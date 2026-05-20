@@ -958,6 +958,17 @@ void rx_sync::rx_sym(const uint8_t sym)
 		assert(0==1);     /* should not occur */
 		break;
 	}
+
+	// P25's FDMA/TDMA decoders write decoded voice into the internal
+	// d_output_queue; DMR/NXDN/YSF/D-STAR use codeword(), which writes
+	// straight to the shared output_queue the host block drains. Forward
+	// the P25 audio there too, so P25 voice reaches the output ports.
+	for (int s = 0; s < 2; ++s) {
+		while (!d_output_queue[s].empty()) {
+			output_queue[s].push_back(d_output_queue[s].front());
+			d_output_queue[s].pop_front();
+		}
+	}
 }
     } // end namespace op25_repeater
 } // end namespace gr
