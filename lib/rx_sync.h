@@ -133,6 +133,7 @@ public:
 	int get_src_id(int slot);
 	int get_dst_id(int slot);
 	int get_cc(int slot);
+	int get_rx_type(void);   // last protocol whose sync was established (rx_types)
 	std::pair<bool,long> get_terminated(int slot);
 	rx_sync(const char * options, log_ts& logger, int debug, int msgq_id, gr::msg_queue::sptr queue, std::array<std::deque<int16_t>, 2> &output_queue, bool d_soft_vocoder);
 	~rx_sync();
@@ -156,6 +157,7 @@ private:
 	uint8_t d_cbuf[CBUF_SIZE*2];
 	unsigned int d_cbuf_idx;
 	enum rx_types d_current_type;
+	enum rx_types d_last_sync_type = RX_TYPE_NONE;  // sticky: last established protocol
 	int d_fragment_len;
 	int d_threshold;
 	int d_rx_count;

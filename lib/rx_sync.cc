@@ -325,8 +325,15 @@ void rx_sync::sync_timeout(rx_types proto)
 	reset_timer();
 }
 
+int rx_sync::get_rx_type(void)
+{
+	return (int)d_last_sync_type;
+}
+
 void rx_sync::sync_established(rx_types proto)
 {
+	if (proto != RX_TYPE_NONE)
+		d_last_sync_type = proto;
 	if (d_debug >= 10) {
 		fprintf(stderr, "%s rx_sync::sync_established: protocol %s\n", logts.get(d_msgq_id), MODE_DATA[proto].type);
 	}

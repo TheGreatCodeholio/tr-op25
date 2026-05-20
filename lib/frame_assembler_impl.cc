@@ -90,6 +90,10 @@ namespace gr {
                 d_sync->set_debug(debug);
         }
 
+        int frame_assembler_impl::get_rx_type() {
+            return d_sync ? d_sync->get_rx_type() : 0;
+        }
+
         frame_assembler::sptr
             frame_assembler::make(const char* options, int debug, int msgq_id, gr::msg_queue::sptr queue, bool d_soft_vocoder)
             {
