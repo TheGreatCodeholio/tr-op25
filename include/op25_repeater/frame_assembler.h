@@ -65,6 +65,11 @@ namespace gr {
                 // rx_types value (0 = none). Lets a caller learn what a
                 // signal actually was after feeding it through.
                 virtual int get_rx_type() { return 0; }
+                // Per-slot call identifiers from rx_sync: source unit,
+                // destination / talkgroup, and DMR color code. -1 = none.
+                virtual int get_src_id(int slot) { return -1; }
+                virtual int get_dst_id(int slot) { return -1; }
+                virtual int get_cc(int slot) { return -1; }
         };
 
     } // namespace op25_repeater

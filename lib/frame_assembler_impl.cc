@@ -94,6 +94,18 @@ namespace gr {
             return d_sync ? d_sync->get_rx_type() : 0;
         }
 
+        int frame_assembler_impl::get_src_id(int slot) {
+            return d_sync ? d_sync->get_src_id(slot) : -1;
+        }
+
+        int frame_assembler_impl::get_dst_id(int slot) {
+            return d_sync ? d_sync->get_dst_id(slot) : -1;
+        }
+
+        int frame_assembler_impl::get_cc(int slot) {
+            return d_sync ? d_sync->get_cc(slot) : -1;
+        }
+
         frame_assembler::sptr
             frame_assembler::make(const char* options, int debug, int msgq_id, gr::msg_queue::sptr queue, bool d_soft_vocoder)
             {

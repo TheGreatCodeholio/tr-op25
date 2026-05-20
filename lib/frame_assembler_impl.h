@@ -60,6 +60,9 @@ namespace gr {
                 void crypt_key(uint16_t keyid, uint8_t algid, const std::vector<uint8_t> &key);
                 void set_voice_codec_callback(voice_codec_cb_t cb, void *user_data);
                 int get_rx_type() override;
+                int get_src_id(int slot) override;
+                int get_dst_id(int slot) override;
+                int get_cc(int slot) override;
 
             public:
                 log_ts logts;
