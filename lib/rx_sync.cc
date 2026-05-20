@@ -53,6 +53,30 @@
 namespace gr{
     namespace op25_repeater{
 
+// Hex dump of a byte buffer to stderr, used by the NXDN debug paths.
+static inline void debug_dump(const char* s, const uint8_t p[], int l) {
+	fprintf(stderr, "%s:", s);
+	for (int i = 0; i < l; i++)
+		fprintf(stderr, " %02x", p[i]);
+	fprintf(stderr, "\n");
+}
+
+// Push a raw NXDN signaling message (LICH-tagged) onto the message queue.
+// Ported from osmocom/op25 rx_sync.cc.
+static inline void qmsg(const gr::msg_queue::sptr msg_queue, const uint8_t s[], int len, int msgq_id) {
+	unsigned char hdr[4] = {0xaa, 0x55, (unsigned char)((msgq_id >> 8) & 0xff), (unsigned char)(msgq_id & 0xff)};
+	if (!msg_queue->full_p()) {
+		gr::message::sptr msg = gr::message::make_from_string(std::string((char*)hdr, 4) + std::string((char*)s, len), -5, 0, 0);
+		msg_queue->insert_tail(msg);
+	}
+}
+
+// Pack a bit array (8 bits/byte, MSB first) into bytes.
+static inline void cfill(uint8_t result[], const uint8_t src[], int len) {
+	for (int i = 0; i < len; i++)
+		result[i] = load_i(src + i * 8, 8);
+}
+
 void rx_sync::cbuf_insert(const uint8_t c) {
 	d_cbuf[d_cbuf_idx] = c;
 	d_cbuf[d_cbuf_idx + CBUF_SIZE] = c;
@@ -231,6 +255,9 @@ rx_sync::rx_sync(const char * options, log_ts& logger, int debug, int msgq_id, g
 	d_expires(0),
 	d_slot_mask(3),
 	d_slot_key(0),
+	d_previous_nxdn_sync(0),
+	d_previous_nxdn_sr_structure(-1),
+	d_previous_nxdn_sr_ran(-1),
 	output_queue(output_queue),
 	p25fdma(d_audio, logger, debug, true, false, true, queue, d_output_queue[0], true, d_soft_vocoder, msgq_id),
 	p25tdma(d_audio, logger, 0, debug, true, queue, d_output_queue[0], true, d_soft_vocoder, msgq_id),
@@ -344,6 +371,7 @@ void rx_sync::codeword(const uint8_t* cw, const enum codeword_types codeword_typ
 
 	switch(codeword_type) {
 	case CODEWORD_DMR:
+	case CODEWORD_NXDN_EHR:   // NXDN half-rate voice is AMBE+2 2250, same as DMR
 		errs = interleaver.process_vcw(&errs_mp[slot_id], cw, b, U);
 		interleaver.pack_cw(p_cw, U);
 		if (d_debug >= 9) {
@@ -530,6 +558,249 @@ int rx_sync::get_cc(int slot) {
 	return -1;
 }
 
+// NXDN frame sync gate. Ported from osmocom/op25 rx_sync.cc.
+// NXDN's frame sync is short (20 bits), so it false-triggers easily. When
+// another protocol is already locked, require the NXDN sync to recur at
+// exactly the 192-symbol frame interval before allowing the switch.
+bool rx_sync::nxdn_gate(enum rx_types sync_detected) {
+	// returns false if sync is either not present or should be ignored
+	static const int NXDN_FRSIZE = 192;
+	bool rc;
+	if (sync_detected == RX_TYPE_NONE)
+		return false;
+	if (sync_detected == d_current_type)
+		return true;
+	if (sync_detected != RX_TYPE_NXDN)
+		return true;
+	if (d_current_type == RX_TYPE_NONE)
+		return true;
+	// trying to switch from another type to nxdn
+	if ((int)d_symbol_count - d_previous_nxdn_sync != NXDN_FRSIZE) {
+		if (d_debug)
+			fprintf(stderr, "%s ignoring NXDN frame sync in state %s, count %d, symbol %d\n", logts.get(d_msgq_id), MODE_DATA[d_current_type].type, (int)d_symbol_count - d_previous_nxdn_sync, d_symbol_count);
+		rc = false;
+	} else {
+		if (d_debug)
+			fprintf(stderr, "%s changing to NXDN from state %s, symbol %d\n", logts.get(d_msgq_id), MODE_DATA[d_current_type].type, d_symbol_count);
+		rc = true;
+	}
+	d_previous_nxdn_sync = (int)d_symbol_count;
+	return rc;
+}
+
+// NXDN 192-symbol frame handler. Ported from osmocom/op25 rx_sync.cc.
+// The first 10 dibits are frame sync; the LICH (next 8 dibits, descrambled)
+// classifies the frame as voice / FACCH / SACCH / CAC. Voice codewords are
+// AMBE+2 half-rate (CODEWORD_NXDN_EHR); the signaling channels are decoded
+// and posted to the message queue for downstream (trunking) consumers.
+void rx_sync::nxdn_frame(const uint8_t symbol_ptr[])
+{
+	uint8_t dbuf[182];
+	uint8_t lich;
+	int answer_len=0;
+	uint8_t answer[32];
+	uint8_t sacch_answer[32];
+	uint8_t lich_buf[8];
+	int lich_parity_received;
+	int lich_parity_computed;
+	int voice=0;
+	int facch=0;
+	int facch2=0;
+	int sacch=0;
+	int cac=0;
+	int sr_structure;
+	int sr_ran;
+
+	memcpy(lich_buf, symbol_ptr+10, sizeof(lich_buf));
+	nxdn_descramble(lich_buf, sizeof(lich_buf));
+	lich = 0;
+	for (int i=0; i<8; i++)
+		lich |= (lich_buf[i] >> 1) << (7-i);
+	lich_parity_received = lich & 1;
+	lich_parity_computed = ((lich >> 7) + (lich >> 6) + (lich >> 5) + (lich >> 4)) & 1;
+	lich = lich >> 1;
+	if (lich_parity_received != lich_parity_computed) {
+		if (d_debug)
+			fprintf(stderr, "%s NXDN lich parity error, ignoring frame at symbol %d\n", logts.get(d_msgq_id), d_symbol_count);
+		return;
+	}
+	switch(lich) {
+	case 0x01:	// CAC type
+	case 0x05:
+		cac = 1;
+		break;
+	case 0x28:
+	case 0x29:
+	case 0x2e:
+	case 0x2f:
+	case 0x48:
+	case 0x49:
+	case 0x4e:
+	case 0x4f:
+	case 0x69:
+	case 0x6f:
+		facch2 = 1;
+		break;
+	case 0x32:
+	case 0x33:
+	case 0x52:
+	case 0x53:
+	case 0x73:
+		voice = 2;	// second half is voice
+		facch = 1;
+		sacch = 1;
+		break;
+	case 0x34:
+	case 0x35:
+	case 0x54:
+	case 0x55:
+	case 0x75:
+		voice = 1;	// first half is voice
+		facch = 2;
+		sacch = 1;
+		break;
+	case 0x36:
+	case 0x37:
+	case 0x56:
+	case 0x57:
+	case 0x77:
+		voice = 3;	// voice in both first and last
+		facch = 0;
+		sacch = 1;
+		break;
+	case 0x20:
+	case 0x21:
+	case 0x30:
+	case 0x31:
+	case 0x40:
+	case 0x41:
+	case 0x50:
+	case 0x51:
+	case 0x61:
+	case 0x71:
+		voice = 0;
+		facch = 3;	// facch in both
+		sacch = 1;
+		break;
+	case 0x38:
+	case 0x39:
+		sacch = 1;
+		break;
+	default:
+		if (d_debug)
+			fprintf(stderr, "%s unsupported NXDN lich type 0x%x, symbol %d\n", logts.get(d_msgq_id), lich, d_symbol_count);
+		voice = 0;
+		break;
+	} // end of switch(lich)
+	if (d_debug > 3)
+		fprintf(stderr, "%s nxdn lich %x voice %d facch %d sacch %d cac %d symbol %d\n", logts.get(d_msgq_id), lich, voice, facch, sacch, cac, d_symbol_count);
+	if (voice || facch || facch2 || sacch || cac) {
+		memcpy(dbuf, symbol_ptr+10, sizeof(dbuf));
+		nxdn_descramble(dbuf, sizeof(dbuf));
+	}
+	if (voice & 1)
+		for (int vcw = 0; vcw < 2; vcw++)
+			codeword(dbuf+38+36*vcw, CODEWORD_NXDN_EHR, 0);
+	if (voice & 2)
+		for (int vcw = 2; vcw < 4; vcw++)
+			codeword(dbuf+38+36*vcw, CODEWORD_NXDN_EHR, 0);
+	if (sacch) {
+		bool non_superframe = (lich == 0x20 || lich == 0x21 || lich == 0x61 || lich == 0x40 || lich == 0x41) ? true : false;
+		answer_len = sizeof(sacch_answer);
+		nxdn_decode_sacch(dbuf+8, 30, sacch_answer, answer_len);  // sacch size = 30 dibits, 26 bits returned if successful
+		sr_structure = load_i(sacch_answer, 2) & 3;
+		if (answer_len > 0 && non_superframe == true && sr_structure == 0) {
+			answer[0] = 's';
+			answer[1] = lich;
+			int nbytes = (answer_len + 7) / 8;
+			cfill(answer+2, sacch_answer, nbytes);
+			qmsg(d_msg_queue, answer, nbytes+2, d_msgq_id);
+			if (d_debug > 2)
+				debug_dump("nxdn: sacch", answer, nbytes+2);
+		} else if (answer_len > 0 && non_superframe == false) {
+			sr_ran = load_i(sacch_answer+2, 6) & 0x3f;
+			bool ok = true;
+			if (d_previous_nxdn_sr_structure == -1 && sr_structure != 3)
+				ok = false;
+			else if (sr_structure < 3 && sr_structure+1 != d_previous_nxdn_sr_structure)
+				ok = false;
+			else if (sr_structure < 3 && d_previous_nxdn_sr_ran != sr_ran)
+				ok = false;
+			if (ok) {
+				int seg = 3 - sr_structure;
+				memcpy(d_sacch_buf + 18*seg, sacch_answer + 8, 18);
+				if (sr_structure > 0) {
+					d_previous_nxdn_sr_ran = sr_ran;
+					d_previous_nxdn_sr_structure = sr_structure;
+				} else {
+					answer[0] = 'S';
+					answer[1] = lich;
+					answer[2] = sr_ran;
+					int nbytes = 9;
+					cfill(answer+3, d_sacch_buf, nbytes);
+					qmsg(d_msg_queue, answer, nbytes+3, d_msgq_id);
+					if (d_debug > 2)
+						debug_dump("nxdn: sacch", answer, nbytes+3);
+					d_previous_nxdn_sr_ran = -1;
+					d_previous_nxdn_sr_structure = -1;
+				}
+			} else {
+				d_previous_nxdn_sr_ran = -1;
+				d_previous_nxdn_sr_structure = -1;
+			}
+		}
+	}
+	if (facch & 1) {
+		answer_len = sizeof(answer)-2;
+		nxdn_decode_facch(dbuf+38,    72, answer+2, answer_len);	// facch size = 72 dibits
+		if (answer_len > 0) {
+			answer[0] = 'f';
+			answer[1] = lich;
+			qmsg(d_msg_queue, answer, answer_len+2, d_msgq_id);
+			if (d_debug > 2)
+				debug_dump("nxdn: facch", answer, answer_len+2);
+		}
+	}
+	if (facch & 2) {
+		if ((facch & 1) && !memcmp(dbuf+38, dbuf+38+72, 72)) {
+			if (d_debug > 5)
+				fprintf(stderr, "%s nxdn: skipping duplicate facch\n", logts.get(d_msgq_id));
+		} else {
+			answer_len = sizeof(answer)-2;
+			nxdn_decode_facch(dbuf+38+72, 72, answer+2, answer_len);
+			if (answer_len > 0) {
+				answer[0] = 'f';
+				answer[1] = lich;
+				qmsg(d_msg_queue, answer, answer_len+2, d_msgq_id);
+				if (d_debug > 2)
+					debug_dump("nxdn: facch", answer, answer_len+2);
+			}
+		}
+	}
+	if (facch2) {
+		answer_len = sizeof(answer)-2;
+		nxdn_decode_facch2_udch(dbuf+8, 174, answer+2, answer_len);
+		if (answer_len > 0) {
+			answer[0] = 'u';
+			answer[1] = lich;
+			qmsg(d_msg_queue, answer, answer_len+2, d_msgq_id);
+			if (d_debug > 2)
+				debug_dump("nxdn: facch2", answer, answer_len+2);
+		}
+	}
+	if (cac) {
+		answer_len = sizeof(answer)-2;
+		nxdn_decode_cac(dbuf+8, 150, answer+2, answer_len);
+		if (answer_len > 0) {
+			answer[0] = 'c';
+			answer[1] = lich;
+			qmsg(d_msg_queue, answer, answer_len+2, d_msgq_id);
+			if (d_debug > 2)
+				debug_dump("nxdn: cac", answer, answer_len+2);
+		}
+	}
+}
+
 void rx_sync::rx_sym(const uint8_t sym)
 {
 	uint8_t bitbuf[864*2];
@@ -553,6 +824,11 @@ void rx_sync::rx_sym(const uint8_t sym)
 		}
 	}
 	cbuf_insert(sym);
+	// NXDN's frame sync is only 20 bits — short enough to false-trigger.
+	// nxdn_gate() suppresses an NXDN sync that isn't a genuine frame-rate
+	// recurrence while another protocol is already locked.
+	if (sync_detected != RX_TYPE_NONE && !nxdn_gate(sync_detected))
+		sync_detected = RX_TYPE_NONE;
 	if (d_current_type == RX_TYPE_NONE && sync_detected == RX_TYPE_NONE) {
 		if (sync_timer.expired()) {
 			sync_timeout(RX_TYPE_NONE);
@@ -579,7 +855,8 @@ void rx_sync::rx_sym(const uint8_t sym)
 			sync_reset();
 			d_rx_count = MODE_DATA[d_current_type].sync_offset + (MODE_DATA[d_current_type].sync_len >> 1);
 		} else {
-			d_threshold = std::min(d_threshold + 1, 2);
+			// NXDN's short sync gets no error tolerance.
+			d_threshold = std::min(d_threshold + 1, (d_current_type == RX_TYPE_NXDN) ? 0 : 2);
 		}
 		d_expires = d_symbol_count + MODE_DATA[d_current_type].expiration;
 	}
@@ -666,6 +943,9 @@ void rx_sync::rx_sym(const uint8_t sym)
 				codeword(bit_ptr + 2*(vcw*72 + 120 + 20), CODEWORD_YSF_HALFRATE, 0);   // 104 bits
 			}
 		}
+		break;
+	case RX_TYPE_NXDN:
+		nxdn_frame(symbol_ptr);
 		break;
 	case RX_N_TYPES:
 		assert(0==1);     /* should not occur */

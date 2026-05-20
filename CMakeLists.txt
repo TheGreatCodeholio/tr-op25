@@ -25,7 +25,7 @@ option(OP25_NID_PARITY_CHECK "Enable P25 NID parity check" OFF)
 # ---- Dependencies --------------------------------------------------------
 find_package(Gnuradio 3.10 REQUIRED
     COMPONENTS runtime filter analog blocks fft pmt)
-find_package(Boost REQUIRED COMPONENTS system thread)
+find_package(Boost REQUIRED COMPONENTS system thread log log_setup)
 
 # op25 headers gate behavior on a packed GNURADIO_VERSION integer.
 math(EXPR GNURADIO_VERSION
@@ -85,6 +85,7 @@ set(OP25_SOURCES
     lib/trellis.cc
     lib/dmr_cai.cc
     lib/dmr_slot.cc
+    lib/nxdn.cc
     lib/op25_audio.cc
     lib/op25_timer.cc
     lib/CCITTChecksumReverse.cpp
@@ -141,7 +142,7 @@ target_link_libraries(gnuradio-op25_repeater
         gnuradio::gnuradio-analog
         gnuradio::gnuradio-blocks
         gnuradio::gnuradio-pmt
-        Boost::system Boost::thread)
+        Boost::system Boost::thread Boost::log Boost::log_setup)
 if(GR_NETWORK_LIBRARY)
     target_link_libraries(gnuradio-op25_repeater PUBLIC ${GR_NETWORK_LIBRARY})
 endif()
