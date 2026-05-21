@@ -862,8 +862,13 @@ void rx_sync::rx_sym(const uint8_t sym)
 			sync_reset();
 			d_rx_count = MODE_DATA[d_current_type].sync_offset + (MODE_DATA[d_current_type].sync_len >> 1);
 		} else {
-			// NXDN's short sync gets no error tolerance.
-			d_threshold = std::min(d_threshold + 1, (d_current_type == RX_TYPE_NXDN) ? 0 : 2);
+			// NXDN's 20-bit frame sync is short, so it was given zero
+			// error tolerance — but that drops every frame whose sync
+			// isn't bit-perfect, leaving a continuous control channel
+			// barely decodable on a real-world signal. Allow 1 bit error
+			// once locked: nxdn_gate() still blocks false protocol
+			// switches and d_expires bounds any false lock.
+			d_threshold = std::min(d_threshold + 1, (d_current_type == RX_TYPE_NXDN) ? 1 : 2);
 		}
 		d_expires = d_symbol_count + MODE_DATA[d_current_type].expiration;
 	}
