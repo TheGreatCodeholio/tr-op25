@@ -83,7 +83,12 @@ static const struct _mode_data {
 	{"DMR",    48,66,144,1728},
 	{"DSTAR",  48,72,96,2016*2},
 	{"YSF",    40,0,480,480*2},
-	{"NXDN",   20,0,192,192*2}
+	// NXDN's 20-bit frame sync is the shortest of any protocol here and
+	// the hardest to catch bit-exact, so it needs MORE expiration grace,
+	// not less. 192*2 (2 frames) timed the lock out constantly on a
+	// continuous control channel; 192*12 matches DMR/P25P2's ~12-frame
+	// grace and lets op25 ride through brief runs of missed syncs.
+	{"NXDN",   20,0,192,192*12}
 };   // index order must match rx_types enum
 
 // op25's C4FM symbol pipeline renders the NXDN frame sync as 0xecf59,
