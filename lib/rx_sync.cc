@@ -859,7 +859,16 @@ void rx_sync::rx_sym(const uint8_t sym)
 			if (d_debug >= 10) {
 				fprintf(stderr, "%s resync at count %d for protocol %s (expected count %d)\n", logts.get(d_msgq_id), d_rx_count, MODE_DATA[d_current_type].type, (MODE_DATA[d_current_type].sync_offset + (MODE_DATA[d_current_type].sync_len >> 1)));
             }
-			sync_reset();
+			// Soft resync: re-align the frame counter and clear the error
+			// threshold, but KEEP the protocol lock — this is what
+			// osmocom's sync_reset() does (d_threshold/d_shift_reg only).
+			// This fork redefined sync_reset() as a full hard reset
+			// (drops d_current_type, zeroes d_sync_reg/d_symbol_count/
+			// d_cbuf_idx). Calling it here nuked the lock on every frame-
+			// timing slip — survivable for DMR (tolerant params) but
+			// fatal for a continuous NXDN control channel.
+			d_threshold = 0;
+			d_shift_reg = 0;
 			d_rx_count = MODE_DATA[d_current_type].sync_offset + (MODE_DATA[d_current_type].sync_len >> 1);
 		} else {
 			// NXDN's 20-bit frame sync is short, so it was given zero
@@ -876,7 +885,12 @@ void rx_sync::rx_sym(const uint8_t sym)
 		if (d_debug >= 10) {
 			fprintf(stderr, "%s %s: sync expiry, symbol %d\n", logts.get(d_msgq_id), MODE_DATA[d_current_type].type, d_symbol_count);
         }
-        sync_reset();
+        // Sync timeout: drop the protocol lock — but, like osmocom, do
+        // NOT hard-reset. The full sync_reset() zeroes d_sync_reg, which
+        // blinds sync detection for the next ~10 symbols; osmocom just
+        // clears d_current_type so re-acquisition is immediate.
+        d_current_type = RX_TYPE_NONE;
+        d_threshold = 0;
 		return;
 	}
 	if (d_rx_count < d_fragment_len)
