@@ -86,7 +86,15 @@ static const struct _mode_data {
 	{"NXDN",   20,0,192,192*2}
 };   // index order must match rx_types enum
 
-static const int KNOWN_MAGICS = 14;
+// op25's C4FM symbol pipeline renders the NXDN frame sync as 0xecf59,
+// not the nominal 0xcdf59 from nxdn_const.h — measured as the dominant
+// d_sync_reg value recurring at the 192-symbol NXDN frame rate (it
+// accounts for the entire 2-bit-error population against 0xcdf59).
+// Without this the bare 0xcdf59 only ever false-matches NXDN on noise
+// (~0.6% of frames) so a continuous control channel never locks.
+static const uint64_t NXDN_SYNC_MAGIC_C4FM = 0xecf59ULL;
+
+static const int KNOWN_MAGICS = 15;
 static const struct _sync_magic {
 	int type;
 	uint64_t magic;
@@ -104,7 +112,8 @@ static const struct _sync_magic {
 	{RX_TYPE_DMR, DMR_T2_DATA_SYNC_MAGIC},
 	{RX_TYPE_DSTAR, DSTAR_FRAME_SYNC_MAGIC},
 	{RX_TYPE_YSF, YSF_FRAME_SYNC_MAGIC},
-	{RX_TYPE_NXDN, NXDN_SYNC_MAGIC}
+	{RX_TYPE_NXDN, NXDN_SYNC_MAGIC},
+	{RX_TYPE_NXDN, NXDN_SYNC_MAGIC_C4FM}
 }; // maps sync patterns to protocols
 
 enum codeword_types {
