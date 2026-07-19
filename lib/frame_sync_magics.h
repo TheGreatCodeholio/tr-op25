@@ -62,5 +62,23 @@ static const uint64_t YSF_FRAME_SYNC_MAGIC     = 0xd471c9634dLL;   // 40 bits
 static const uint64_t SMARTNET_SYNC_MAGIC      = 0xACLL; // 8 bits
 static const uint64_t SUBCHANNEL_SYNC_MAGIC    = 0x08LL; // 5 bits
 
+// EDACS (Standard / Networked, 9600 baud control channel)
+// 48-bit frame sync. The distinctive run 0x7125555 matches the documented
+// EDACS standard frame sync (RadioReference: 0x155557125555 — the same
+// pattern; the two MSBs here are part of the surrounding 0101 dotting).
+// EDACS_FRAME_SYNC_INV covers the opposite slicer polarity.
+static const uint64_t EDACS_FRAME_SYNC_MAGIC   = 0x555557125555LL; // 48 bits
+static const uint64_t EDACS_FRAME_SYNC_INV     = 0x555557125555LL ^ 0xFFFFFFFFFFFFLL;
+
+// EDACS ProVoice (digital voice) — 32-bit frame syncs.
+// Standard and EA tag trunked voice channels; conventional tags
+// single-channel ProVoice. *_INV cover the opposite slicer polarity.
+static const uint64_t PROVOICE_SYNC_MAGIC      = 0xA8EDCCCCLL; // 32 bits, standard
+static const uint64_t PROVOICE_SYNC_INV        = 0xA8EDCCCCLL ^ 0xFFFFFFFFLL;
+static const uint64_t PROVOICE_EA_SYNC_MAGIC   = 0x6B27CADCLL; // 32 bits, extended addressing
+static const uint64_t PROVOICE_EA_SYNC_INV     = 0x6B27CADCLL ^ 0xFFFFFFFFLL;
+static const uint64_t PROVOICE_CONV_SYNC_MAGIC = 0xA8EDAAAALL; // 32 bits, conventional
+static const uint64_t PROVOICE_CONV_SYNC_INV   = 0xA8EDAAAALL ^ 0xFFFFFFFFLL;
+
 
 #endif /* INCLUDED_FRAME_SYNC_MAGICS */

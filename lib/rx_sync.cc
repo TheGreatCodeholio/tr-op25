@@ -61,14 +61,25 @@ static inline void debug_dump(const char* s, const uint8_t p[], int l) {
 	fprintf(stderr, "\n");
 }
 
-// Push a raw NXDN signaling message (LICH-tagged) onto the message queue.
-// Ported from osmocom/op25 rx_sync.cc.
-static inline void qmsg(const gr::msg_queue::sptr msg_queue, const uint8_t s[], int len, int msgq_id) {
-	unsigned char hdr[4] = {0xaa, 0x55, (unsigned char)((msgq_id >> 8) & 0xff), (unsigned char)(msgq_id & 0xff)};
-	if (!msg_queue->full_p()) {
-		gr::message::sptr msg = gr::message::make_from_string(std::string((char*)hdr, 4) + std::string((char*)s, len), -5, 0, 0);
-		msg_queue->insert_tail(msg);
+// Push an NXDN signaling message onto the queue. The decoded buffer s[]
+// is [channel-tag][LICH][payload]; the tag selects the NXDN message type
+// and is dropped — the channel is carried in the message type, the same
+// protocol-tagged scheme P25/DMR/SmartNet/EDACS use.
+static inline void qmsg(const gr::msg_queue::sptr msg_queue, const uint8_t s[], int len, int msgq_id, log_ts& logts) {
+	if (msgq_id < 0 || msg_queue->full_p() || len < 2)
+		return;
+	int m_type;
+	switch (s[0]) {                       // s[0] = channel tag
+		case 'c':           m_type = M_NXDN_CAC;   break;
+		case 'f':           m_type = M_NXDN_FACCH; break;
+		case 'u':           m_type = M_NXDN_UDCH;  break;
+		case 's': case 'S': m_type = M_NXDN_SACCH; break;
+		default:            return;
 	}
+	// body = LICH byte + decoded payload (the channel is in the type)
+	gr::message::sptr msg = gr::message::make_from_string(std::string((char*)s + 1, len - 1),
+		get_msg_type(PROTOCOL_NXDN, m_type), (msgq_id << 1), logts.get_ts());
+	msg_queue->insert_tail(msg);
 }
 
 // Pack a bit array (8 bits/byte, MSB first) into bytes.
@@ -315,6 +326,11 @@ void rx_sync::sync_timeout(rx_types proto)
 			break;
 		case RX_TYPE_DMR:
 			msg = gr::message::make_from_string(m_buf, get_msg_type(PROTOCOL_DMR, M_DMR_TIMEOUT), (d_msgq_id << 1), logts.get_ts());
+            if (!d_msg_queue->full_p())
+				d_msg_queue->insert_tail(msg);
+			break;
+		case RX_TYPE_NXDN:
+			msg = gr::message::make_from_string(m_buf, get_msg_type(PROTOCOL_NXDN, M_NXDN_TIMEOUT), (d_msgq_id << 1), logts.get_ts());
             if (!d_msg_queue->full_p())
 				d_msg_queue->insert_tail(msg);
 			break;
@@ -721,7 +737,7 @@ void rx_sync::nxdn_frame(const uint8_t symbol_ptr[])
 			answer[1] = lich;
 			int nbytes = (answer_len + 7) / 8;
 			cfill(answer+2, sacch_answer, nbytes);
-			qmsg(d_msg_queue, answer, nbytes+2, d_msgq_id);
+			qmsg(d_msg_queue, answer, nbytes+2, d_msgq_id, logts);
 			if (d_debug > 2)
 				debug_dump("nxdn: sacch", answer, nbytes+2);
 		} else if (answer_len > 0 && non_superframe == false) {
@@ -745,7 +761,7 @@ void rx_sync::nxdn_frame(const uint8_t symbol_ptr[])
 					answer[2] = sr_ran;
 					int nbytes = 9;
 					cfill(answer+3, d_sacch_buf, nbytes);
-					qmsg(d_msg_queue, answer, nbytes+3, d_msgq_id);
+					qmsg(d_msg_queue, answer, nbytes+3, d_msgq_id, logts);
 					if (d_debug > 2)
 						debug_dump("nxdn: sacch", answer, nbytes+3);
 					d_previous_nxdn_sr_ran = -1;
@@ -763,7 +779,7 @@ void rx_sync::nxdn_frame(const uint8_t symbol_ptr[])
 		if (answer_len > 0) {
 			answer[0] = 'f';
 			answer[1] = lich;
-			qmsg(d_msg_queue, answer, answer_len+2, d_msgq_id);
+			qmsg(d_msg_queue, answer, answer_len+2, d_msgq_id, logts);
 			if (d_debug > 2)
 				debug_dump("nxdn: facch", answer, answer_len+2);
 		}
@@ -778,7 +794,7 @@ void rx_sync::nxdn_frame(const uint8_t symbol_ptr[])
 			if (answer_len > 0) {
 				answer[0] = 'f';
 				answer[1] = lich;
-				qmsg(d_msg_queue, answer, answer_len+2, d_msgq_id);
+				qmsg(d_msg_queue, answer, answer_len+2, d_msgq_id, logts);
 				if (d_debug > 2)
 					debug_dump("nxdn: facch", answer, answer_len+2);
 			}
@@ -790,7 +806,7 @@ void rx_sync::nxdn_frame(const uint8_t symbol_ptr[])
 		if (answer_len > 0) {
 			answer[0] = 'u';
 			answer[1] = lich;
-			qmsg(d_msg_queue, answer, answer_len+2, d_msgq_id);
+			qmsg(d_msg_queue, answer, answer_len+2, d_msgq_id, logts);
 			if (d_debug > 2)
 				debug_dump("nxdn: facch2", answer, answer_len+2);
 		}
@@ -801,7 +817,7 @@ void rx_sync::nxdn_frame(const uint8_t symbol_ptr[])
 		if (answer_len > 0) {
 			answer[0] = 'c';
 			answer[1] = lich;
-			qmsg(d_msg_queue, answer, answer_len+2, d_msgq_id);
+			qmsg(d_msg_queue, answer, answer_len+2, d_msgq_id, logts);
 			if (d_debug > 2)
 				debug_dump("nxdn: cac", answer, answer_len+2);
 		}

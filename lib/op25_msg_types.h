@@ -25,6 +25,9 @@
 static const int16_t PROTOCOL_P25       =  0;
 static const int16_t PROTOCOL_DMR       =  1;
 static const int16_t PROTOCOL_SMARTNET  =  2;
+static const int16_t PROTOCOL_EDACS     =  3;
+static const int16_t PROTOCOL_NXDN      =  4;
+static const int16_t PROTOCOL_PROVOICE  =  5;
 
 // Msg Types (protocol specific)
 
@@ -66,6 +69,29 @@ static const int16_t M_DMR_SLOT_ESB     =  9;
 static const int16_t M_SMARTNET_TIMEOUT = -1;
 static const int16_t M_SMARTNET_OSW     =  0;
 static const int16_t M_SMARTNET_END_PTT = 15;
+
+// EDACS Messages
+//   M_EDACS_MESSAGE carries one BCH-corrected 28-bit control-channel
+//   message word (4 bytes, big-endian). Standard-vs-EA interpretation is
+//   left to the trunking consumer.
+static const int16_t M_EDACS_TIMEOUT    = -1;
+static const int16_t M_EDACS_MESSAGE    =  0;
+
+// NXDN Messages
+//   Signaling channels decoded from the NXDN superframe. Each message
+//   body is the 8-bit LICH followed by the decoded channel payload; the
+//   channel is identified by the message type.
+static const int16_t M_NXDN_TIMEOUT     = -1;
+static const int16_t M_NXDN_CAC         =  0;  // Common Access Channel (control)
+static const int16_t M_NXDN_FACCH       =  1;  // Fast Associated Control Channel
+static const int16_t M_NXDN_SACCH       =  2;  // Slow Associated Control Channel
+static const int16_t M_NXDN_UDCH        =  3;  // FACCH2 / User Data Channel
+
+// PROVOICE Messages
+//   M_PROVOICE_VOICE carries the 16-bit logical ID (LID) of the talker,
+//   big-endian, posted once per decoded ProVoice voice frame.
+static const int16_t M_PROVOICE_TIMEOUT = -1;
+static const int16_t M_PROVOICE_VOICE   =  0;
 
 inline long get_msg_type(const int16_t proto, const int16_t msg) { return ((uint32_t)proto << 16) | ((uint32_t)msg & 0xffff); }
 

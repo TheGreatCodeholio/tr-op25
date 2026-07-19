@@ -42,6 +42,24 @@
 
 #define _CRC_CHECK_ 0
 
+// DMR control-block CRC-CCITT (ETSI TS 102 361-1 B.3.11): poly 0x1021 in
+// the classic MSB-first LFSR form — the message bit XORs the register's
+// top bit to drive the feedback, the bit itself is not shifted in — then
+// the result is inverted. This computes M(x)*x^16 mod G(x), which is NOT
+// what crc16() in crc16.h produces (that feeds the bit into the LSB and
+// yields M(x) mod G(x)). DMR CSBK/MBC CRCs require this form. Matches
+// dsd-fme's ComputeCrcCCITT.
+static uint16_t crc_ccitt_dmr(const uint8_t* bits, int len) {
+	uint16_t crc = 0;
+	for (int i = 0; i < len; i++) {
+		if (((crc >> 15) & 1) ^ (bits[i] & 1))
+			crc = (crc << 1) ^ 0x1021;
+		else
+			crc <<= 1;
+	}
+	return crc ^ 0xffff;
+}
+
 dmr_slot::dmr_slot(const int chan, log_ts& logger, const int debug, int msgq_id, gr::msg_queue::sptr queue) :
 	d_rc(0),
 	d_sb(0),
@@ -255,19 +273,23 @@ dmr_slot::decode_slot_type() {
 
 bool
 dmr_slot::decode_csbk(uint8_t* csbk) {
-	// Apply mask and validate CRC
+	// Validate the CSBK CRC: DMR CRC-CCITT over the 80-bit payload, the
+	// transmitted 16-bit CRC XOR-masked with 0xA5A5 (the CSBK mask —
+	// Connect Plus and Capacity Plus CSBKs use the same). Reject on
+	// mismatch so only valid control blocks reach the consumer.
+	uint16_t csbk_rx_crc = 0;
 	for (int i = 0; i < 16; i++)
-		csbk[i+80] ^= CSBK_CRC_MASK[i];
-#if _CRC_CHECK_
-	if (crc16(csbk, 96) != 0)
+		csbk_rx_crc = (csbk_rx_crc << 1) | (csbk[i + 80] & 1);
+	if ((uint16_t)(crc_ccitt_dmr(csbk, 80) ^ 0xA5A5) != csbk_rx_crc) {
+		if (d_debug >= 10)
+			fprintf(stderr, "%s Slot(%d), CSBK CRC failure\n", logts.get(d_msgq_id), d_chan);
 		return false;
-#endif
-
-	// pack and send up the stack
-	std::string csbk_msg(10,0);
-	for (int i = 0; i < 80; i++) {
-		csbk_msg[i/8] = (csbk_msg[i/8] << 1) + csbk[i];
 	}
+
+	// pack the 80-bit CSBK payload and send up the stack
+	std::string csbk_msg(10, 0);
+	for (int i = 0; i < 80; i++)
+		csbk_msg[i / 8] = (csbk_msg[i / 8] << 1) + csbk[i];
 	send_msg(csbk_msg, M_DMR_SLOT_CSBK);
 
 	// Extract parameters for logging purposes
@@ -316,15 +338,16 @@ bool
 dmr_slot::decode_mbc_header(uint8_t* mbc) {
 	d_mbc_state = DATA_INVALID;
 
-	// Apply mask and validate CRC
+	// Validate the MBC header CRC: DMR CRC-CCITT over the 80-bit header,
+	// the transmitted 16-bit CRC XOR-masked with 0xAAAA (MBC header mask).
+	uint16_t mbc_rx_crc = 0;
 	for (int i = 0; i < 16; i++)
-		mbc[i+80] ^= MBC_HEADER_CRC_MASK[i];
-#if _CRC_CHECK_
-	if (crc16(mbc, 96) != 0) {
-		fprintf(stderr, "%s MBC Header CRC failure\n", logts.get(d_msgq_id));
+		mbc_rx_crc = (mbc_rx_crc << 1) | (mbc[i + 80] & 1);
+	if ((uint16_t)(crc_ccitt_dmr(mbc, 80) ^ 0xAAAA) != mbc_rx_crc) {
+		if (d_debug >= 10)
+			fprintf(stderr, "%s MBC Header CRC failure\n", logts.get(d_msgq_id));
 		return false;
 	}
-#endif
 
 	// Extract parameters
 	uint8_t  mbc_lb   = mbc[0] & 0x1;
@@ -364,19 +387,22 @@ dmr_slot::decode_mbc_continue(uint8_t* mbc) {
 			fprintf(stderr, "%s Slot(%d), CC(%x), MBC CONT LB(%d)\n", logts.get(d_msgq_id), d_chan, get_slot_cc(), mbc_lb);
 		}
 	} else {
-		// Validate CRC, excluding first 80 bits of header
-#if _CRC_CHECK_
-		if ((d_mbc.size() < 175) || 
-		    (crc16((uint8_t*)(d_mbc.data() + 80), d_mbc.size() - 80) != 0)) {
+		// Validate CRC: CRC-CCITT over the continuation blocks (all bits
+		// after the 80-bit header) excluding the trailing 16-bit CRC,
+		// which is unmasked for the MBC last block.
+		if (d_mbc.size() < 176) {
 			d_mbc_state = DATA_INVALID;
 			return false;
 		}
-#else
-		if (d_mbc.size() < 175) {
-			d_mbc_state = DATA_INVALID;
-			return false;
+		{
+			uint16_t mbc_crc = 0;
+			for (size_t i = d_mbc.size() - 16; i < d_mbc.size(); i++)
+				mbc_crc = (mbc_crc << 1) | (d_mbc[i] & 1);
+			if (crc_ccitt_dmr((uint8_t*)(d_mbc.data() + 80), (int)(d_mbc.size() - 96)) != mbc_crc) {
+				d_mbc_state = DATA_INVALID;
+				return false;
+			}
 		}
-#endif
 
 		d_mbc.resize(d_mbc.size()-16); // discard trailing CRC
 		d_mbc_state = DATA_VALID;

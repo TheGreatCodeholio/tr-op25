@@ -75,10 +75,16 @@ set(OP25_SOURCES
     lib/software_imbe_decoder.cc
     lib/ambe.c
     lib/mbelib.c
+    lib/ecc.c
+    lib/imbe7200x4400.c
+    lib/imbe7100x4400.c
     lib/ambe_encoder.cc
     lib/rx_sync.cc
     lib/rx_smartnet.cc
     lib/rx_subchannel.cc
+    lib/rx_edacs.cc
+    lib/edacs_bch.cc
+    lib/rx_provoice.cc
     lib/hamming.cc
     lib/golay2087.cc
     lib/bptc19696.cc
@@ -152,3 +158,31 @@ install(TARGETS gnuradio-op25_repeater
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(DIRECTORY include/op25_repeater
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+# ---- Tests ---------------------------------------------------------------
+option(OP25_BUILD_TESTS "Build decoder unit tests" OFF)
+if(OP25_BUILD_TESTS)
+    enable_testing()
+    foreach(t edacs_test provoice_test)
+        add_executable(${t} tests/${t}.cc)
+        target_include_directories(${t} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/lib)
+        target_link_libraries(${t} PRIVATE
+            gnuradio-op25_repeater
+            gnuradio::gnuradio-runtime
+            gnuradio::gnuradio-pmt)
+        add_test(NAME ${t} COMMAND ${t})
+    endforeach()
+
+    # capture-validation harnesses (built, not run as tests)
+    foreach(h edacs_decode provoice_decode dmr_decode dmr_iq_decode nxdn_iq_decode)
+        add_executable(${h} tools/${h}.cc)
+        target_include_directories(${h} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/lib)
+        target_compile_definitions(${h} PRIVATE GNURADIO_VERSION=${GNURADIO_VERSION})
+        target_link_libraries(${h} PRIVATE
+            gnuradio-op25_repeater
+            gnuradio::gnuradio-runtime
+            gnuradio::gnuradio-pmt)
+    endforeach()
+endif()

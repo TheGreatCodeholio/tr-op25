@@ -77,6 +77,41 @@ void mbe_synthesizeSpeechf (float *aout_buf, mbe_parms * cur_mp, mbe_parms * pre
 void mbe_synthesizeSpeech (short *aout_buf, mbe_parms * cur_mp, mbe_parms * prev_mp, int uvquality);
 void mbe_floattoshort (float *float_buf, short *aout_buf);
 
+/*
+ * Prototypes from ecc.c
+ */
+void mbe_checkGolayBlock (long int *block);
+int mbe_golay2312 (char *in, char *out);
+int mbe_hamming1511 (char *in, char *out);
+int mbe_7100x4400hamming1511 (char *in, char *out);
+
+/*
+ * Prototypes from imbe7200x4400.c
+ */
+void mbe_dumpImbe4400Data (char *imbe_d);
+void mbe_dumpImbe7200x4400Data (char *imbe_d);
+void mbe_dumpImbe7200x4400Frame (char imbe_fr[8][23]);
+int mbe_eccImbe7200x4400C0 (char imbe_fr[8][23]);
+int mbe_eccImbe7200x4400Data (char imbe_fr[8][23], char *imbe_d);
+int mbe_decodeImbe4400Parms (char *imbe_d, mbe_parms * cur_mp, mbe_parms * prev_mp);
+void mbe_demodulateImbe7200x4400Data (char imbe[8][23]);
+void mbe_processImbe4400Dataf (float *aout_buf, int *errs, int *errs2, char *err_str, char imbe_d[88], mbe_parms * cur_mp, mbe_parms * prev_mp, mbe_parms * prev_mp_enhanced, int uvquality);
+void mbe_processImbe4400Data (short *aout_buf, int *errs, int *errs2, char *err_str, char imbe_d[88], mbe_parms * cur_mp, mbe_parms * prev_mp, mbe_parms * prev_mp_enhanced, int uvquality);
+void mbe_processImbe7200x4400Framef (float *aout_buf, int *errs, int *errs2, char *err_str, char imbe_fr[8][23], char imbe_d[88], mbe_parms * cur_mp, mbe_parms * prev_mp, mbe_parms * prev_mp_enhanced, int uvquality);
+void mbe_processImbe7200x4400Frame (short *aout_buf, int *errs, int *errs2, char *err_str, char imbe_fr[8][23], char imbe_d[88], mbe_parms * cur_mp, mbe_parms * prev_mp, mbe_parms * prev_mp_enhanced, int uvquality);
+
+/*
+ * Prototypes from imbe7100x4400.c
+ */
+void mbe_dumpImbe7100x4400Data (char *imbe_d);
+void mbe_dumpImbe7100x4400Frame (char imbe_fr[7][24]);
+int mbe_eccImbe7100x4400C0 (char imbe_fr[7][24]);
+int mbe_eccImbe7100x4400Data (char imbe_fr[7][24], char *imbe_d);
+void mbe_demodulateImbe7100x4400Data (char imbe[7][24]);
+void mbe_convertImbe7100to7200 (char *imbe_d);
+void mbe_processImbe7100x4400Framef (float *aout_buf, int *errs, int *errs2, char *err_str, char imbe_fr[7][24], char imbe_d[88], mbe_parms * cur_mp, mbe_parms * prev_mp, mbe_parms * prev_mp_enhanced, int uvquality);
+void mbe_processImbe7100x4400Frame (short *aout_buf, int *errs, int *errs2, char *err_str, char imbe_fr[7][24], char imbe_d[88], mbe_parms * cur_mp, mbe_parms * prev_mp, mbe_parms * prev_mp_enhanced, int uvquality);
+
 #ifdef __cplusplus
 }
 #endif

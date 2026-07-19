@@ -27,6 +27,8 @@
 #include "rx_sync.h"
 #include "rx_smartnet.h"
 #include "rx_subchannel.h"
+#include "rx_edacs.h"
+#include "rx_provoice.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -142,6 +144,10 @@ namespace gr {
                 d_sync = new rx_smartnet(options, logts, debug, msgq_id, queue);
             else if (strcasecmp(options, "subchannel") == 0)
                 d_sync = new rx_subchannel(options, logts, debug, msgq_id, queue);
+            else if (strncasecmp(options, "edacs", 5) == 0)
+                d_sync = new rx_edacs(options, logts, debug, msgq_id, queue);
+            else if (strncasecmp(options, "provoice", 8) == 0)
+                d_sync = new rx_provoice(options, logts, debug, msgq_id, queue, output_queue);
             else
                 d_sync = new rx_sync(options, logts, debug, msgq_id, queue, output_queue, d_soft_vocoder);
         }
@@ -171,8 +177,16 @@ namespace gr {
           amt_produce = output_queue.size();
         }
 */  
-        produce(0, output_queue[0].size());
-        produce(1, output_queue[1].size());
+        // Bound each slot's emit by noutput_items (the output buffer
+        // size). Producing output_queue.size() unconditionally ignored
+        // GR backpressure: when downstream was slower than the audio
+        // rate (e.g. wavfile_sink doing disk I/O), this overran the
+        // output buffer and crashed in general_work.
+        size_t avail = (size_t)noutput_items;
+        size_t p0 = (output_queue[0].size() < avail) ? output_queue[0].size() : avail;
+        size_t p1 = (output_queue[1].size() < avail) ? output_queue[1].size() : avail;
+        produce(0, p0);
+        produce(1, p1);
 
             if ((output_queue[0].size() > 0) || ( output_queue[1].size() > 0)) {
         //BOOST_LOG_TRIVIAL(info) << "DMR Frame Assembler - Amt Prod: " << amt_produce << " output_queue 0: " << output_queue[0].size() << " output_queue 1: " << output_queue[1].size() <<" noutput_items: " <<  noutput_items;
@@ -199,12 +213,15 @@ namespace gr {
         if (terminated) {
             add_item_tag(0, nitems_written(0), pmt::intern("terminate"), pmt::from_long(1), pmt::intern(name()));
         }*/
-          for (int i = 0; i < output_queue[slot_id].size(); i++) {
-              //BOOST_LOG_TRIVIAL(info) << output_queue[slot_id][i];
+          size_t produced_count = (slot_id == 0) ? p0 : p1;
+          for (size_t i = 0; i < produced_count; i++) {
             out[i] = output_queue[slot_id][i];
           }
-          output_queue[slot_id].clear();
-          //output_queue[slot_id].erase(output_queue[slot_id].begin(), output_queue[slot_id].begin() + output_queue[slot_id].size());
+          // Erase only what we produced — leave any over-flow samples
+          // in the deque for the next call (no audio dropped on
+          // backpressure).
+          output_queue[slot_id].erase(output_queue[slot_id].begin(),
+                                      output_queue[slot_id].begin() + produced_count);
         }
 
         //BOOST_LOG_TRIVIAL(info) << "DMR Frame Assembler - Amt Prod: " << amt_produce << " output_items 0: " << len(output_items[0]) << " output_items 1: " << len(output_items[1]) <<" noutput_items: " <<  noutput_items;
