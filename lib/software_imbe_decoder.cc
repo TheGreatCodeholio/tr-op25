@@ -36,6 +36,366 @@
 #include <math.h>
 #include <string.h>
 
+#include <chrono>
+#include <climits>
+#include <mutex>
+#include <string>
+#include <vector>
+
+// =============================================================================
+// AUDIO TUNING PARAMETERS  (reference documentation)
+// =============================================================================
+//
+// As of Phase 2 these knobs live in the VocoderParams struct in
+// software_imbe_decoder.h - this block is just the long-form documentation
+// for what each one does. Edit the defaults in the struct (or override at
+// runtime via software_imbe_decoder::set_params()) and rebuild.
+//
+// Each block names a single stage of the synthesis pipeline; defaults reflect
+// the values that sounded best on the WMATA (P25 Phase 1) test recording.
+//
+// Pipeline order:
+//   decode_spectral_amplitudes -> enhance_spectral_amplitudes (TIA spec)
+//     -> adaptive_smoothing (TIA spec, error-rate gated)
+//     -> POSTFILTER  (FMT_*, below)        magnitude domain - shapes formants
+//     -> synth_unvoiced (FFT-style)
+//     -> synth_voiced  (PHASE_*, below)    sinusoidal - regenerates phase
+//
+// -----------------------------------------------------------------------------
+// Formant postfilter (apply_formant_postfilter, after US5241650, expired 2009)
+// -----------------------------------------------------------------------------
+// Emphasize formant peaks and attenuate inter-formant valleys in the
+// magnitude domain.  M'[l] = M[l] * 2^(alpha * (log2 M[l] - log2 M_smooth[l]))
+// where M_smooth is a (2W+1)-tap centered moving average across harmonics.
+// Total energy is renormalized so overall loudness doesn't change.
+//
+// FMT_ALPHA - emphasis strength.
+//   0.0  -> postfilter off (identity)
+//   0.15 -> very mild brightening
+//   0.25 -> mild (recommended default)
+//   0.35 -> noticeable formant shape, edges of "tinny"
+//   0.5+ -> aggressive, often too sharp / sibilant
+//
+// FMT_W - half-width of the smoothing window in harmonics (window = 2*W+1).
+//   2 -> 5-tap, narrower formants get more boost
+//   3 -> 7-tap, ~1 formant wide (recommended default)
+//   5 -> 11-tap, smoother result, less emphasis per peak
+
+// -----------------------------------------------------------------------------
+// Voiced phase regeneration (synth_voiced)
+// -----------------------------------------------------------------------------
+// Replaces the TIA-spec random-phase term (which sounded buzzy/comb-filtered
+// in our use) with three layered effects:
+//
+//   1. Linear phase psi1*l    - glottal-pulse alignment (TIA spec).
+//   2. Spectral-envelope phase per US5701390 (DVSI, expired 2015):
+//        phi_env(l) = Sum_{m=1..D} (B[l+m] - B[l-m]) / m,  B = log2(M).
+//      A discrete Hilbert transform of log-magnitude that yields the
+//      minimum-phase response of the spectral envelope - phase correlates
+//      with formant shape, which is what natural speech does.
+//   3. Residual random phase scaled by Luv/L (TIA eq. 142) - keeps purely
+//      voiced frames from collapsing back to zero-phase buzz on locally
+//      flat spectra. Set to 0 if you want fully deterministic synthesis.
+//
+// PHASE_C_ENV - envelope-phase scaling (~2/pi for a true discrete Hilbert).
+//   0.0  -> envelope phase off, falls back to TIA random phase only
+//   0.55 -> mild, partial buzz reduction
+//   0.75 -> recommended default
+//   1.0  -> patent's nominal weight; can sound "echoey"
+//
+// PHASE_W_RAND - residual random phase weight (multiplies Luv/L*z(l)).
+//   0.0  -> deterministic envelope-only (recommended default)
+//   0.25 -> small randomness floor (TIA-like behavior layered on top)
+//   1.0  -> pure TIA eq. 142 contribution (likely brings buzz back)
+//
+// PHASE_LOW_BLEND - envelope-phase weight applied to LOW harmonics (l<=L/4).
+// Low harmonics carry the glottal-pulse phase alignment that makes voiced
+// speech sound "alive"; full envelope phase there can make the voice sound
+// reedy. Lower values preserve more of the linear-phase glottal structure.
+//   0.0  -> pure linear phase on low harmonics (very glottal/buzzy)
+//   0.40 -> recommended default
+//   0.5  -> evenly mixed with high harmonics
+//   1.0  -> same envelope weight as high harmonics (least glottal)
+//
+// PHASE_KERNEL_D - half-length of the 1/m kernel; full length = 2*D+1.
+//   Patent's preferred value is 19 (39-tap). Larger = more spectral context
+//   in each phi_l, smoother phase variation; smaller = more local. Don't
+//   bother changing unless reading the patent.
+//
+// PHASE_KERNEL_GAMMA - geometric decay applied to extrapolated B[l] for l>L
+// (so the kernel doesn't run off the end of the harmonic array). Patent's
+// value is 0.72; rarely needs tuning.
+
+// -----------------------------------------------------------------------------
+// Voicing-decision smoothing (smooth_voicing_decisions, after US6912496,
+// expired Mar 2023)
+// -----------------------------------------------------------------------------
+// IMBE voicing decisions vee[l] are per-band-per-frame, and under marginal RF
+// they can chatter (a single band flipping V/UV/V on successive frames). That
+// chatter sounds like clicks or warble at phoneme boundaries. The patent
+// applies a median filter to the voicing trajectory over a short sequence of
+// frames; here we use the current frame plus N-1 past frames so there's no
+// added latency.
+//
+// VOICING_SMOOTH_TAPS - total filter length (current + (N-1) past frames).
+//   1 -> off (no smoothing)
+//   3 -> 3-tap median, drops single-frame outliers (recommended default)
+//   5 -> 5-tap median, smoother but voicing changes lag 2 frames
+
+// -----------------------------------------------------------------------------
+// UV->V phase reset (synth_voiced, after US6963833, expired Mar 2022)
+// -----------------------------------------------------------------------------
+// At a fully-unvoiced -> voiced transition (start of a vowel after silence or
+// fricative), the running psi1 phase accumulator carries whatever value it had
+// when the last voiced segment ended. That stale phase can land harmonics in
+// alignment at sample 0 of the onset frame, producing a click. The patent's
+// fix is to initialize phases from a known clean state at UV->V transitions.
+// We implement this by resetting psi1 to 0 on detection of UV->V; the
+// envelope-derived phase term then provides natural per-harmonic offsets.
+//
+// UV_TO_V_RESET - enable the reset.
+//   false -> off (keeps prior psi1 across silence)
+//   true  -> reset psi1=0 at voicing onset (recommended default)
+
+// -----------------------------------------------------------------------------
+// Subframe-style amplitude/phase interpolation (synth_voiced, after US6131084,
+// expired ~2017)
+// -----------------------------------------------------------------------------
+// synth_voiced has two synthesis paths per voiced harmonic:
+//   - "fine transition": quadratic phase + linear amplitude interpolation
+//     across the 160-sample frame (smoothest, sounds natural).
+//   - "coarse transition": windowed overlap-add of prev and current frame
+//     params (used when pitch jumps or for high harmonics; sounds blockier
+//     on sustained vowels).
+// The TIA spec gates fine transition by ell < 8 && |dw0|/w0 < 0.1. The patent
+// describes interpolating amplitude/frequency/phase to match adjacent segments
+// for more harmonics. Loosening these gates extends the smoother path higher
+// in the spectrum and through small natural pitch wobbles.
+//
+// INTERP_MAX_L - upper harmonic limit for fine-transition interpolation.
+//    8 -> TIA spec default
+//   12 -> recommended, audibly smoother on sustained vowels
+//   16 -> smoothest, may smear fast consonant transitions
+//   L  -> always interpolate (likely too smeared)
+//
+// INTERP_PITCH_TOL - max |w0 - Oldw0| / w0 for fine transition.
+//   0.10 -> TIA spec default
+//   0.15 -> recommended, catches normal pitch wobble
+//   0.20 -> includes mild vibrato; risks smearing real pitch jumps
+
+// -----------------------------------------------------------------------------
+// Repeated-frame amplitude decay (decode_fullrate, repeat path)
+// -----------------------------------------------------------------------------
+// When a frame is gated to "repeat the last good frame's parameters" (b0>207,
+// E0>=2, or ET >= 10+40*ER, but rpt_ctr < 4), the synth re-renders the
+// previous good frame's spectral envelope. Without any decay, several
+// consecutive repeats produce a sustained tone at the last formant
+// configuration - audible as ringing / warble / buzz at the end of phonemes
+// whenever a tail of marginal frames triggers a few repeats before the
+// 4-frame mute threshold hits. A small linear decay per repeat fades the
+// held formants out naturally so the transition to silence is gradual
+// instead of "tone for 60 ms then a hard cut to zero".
+//
+// Applied only to M[l][New] (the magnitudes the synth reads). Mu/log2Mu are
+// left at full value - they're decoder memory used for parameter prediction
+// in the NEXT non-repeat frame, and decaying them would distort later
+// amplitude decoding.
+//
+// REPEAT_AMPLITUDE_DECAY - multiplier applied to M each repeat. Compounds
+// across consecutive repeats because [Old] = previous [New] after the swap.
+//   1.00 -> no decay (sustained tones, prior behavior)
+//   0.85 -> recommended; ~72% after 2 repeats, ~61% after 3
+//   0.70 -> aggressive; ~49% after 2, ~34% after 3
+//   0.50 -> very aggressive; ~25% after 2, near-silent after 3
+
+// =============================================================================
+// TELEMETRY
+// =============================================================================
+// Off by default; set env var OP25_DEBUG_VOCODER=1 before launching
+// trunk-recorder to enable. When on, every TELEMETRY_WINDOW_SEC, an aggregate
+// summary across all P25 calls handled by all software_imbe_decoder instances
+// is written to stderr. Useful for picking knob values from a live system.
+//
+// Aggregated per window:
+//   - frame counts, % muted, % repeated
+//   - V/UV band-flips per second (chatter signal)
+//   - % of frames with >25% pitch jump
+//   - smoothed-ER mean and 95th percentile
+//   - L (#harmonics) range/mean, Luv mean
+//   - output crest factor and spectral flatness (from M[l])
+//   - one-line tuning hint string based on those metrics
+static constexpr int    TELEMETRY_WINDOW_SEC      = 60;
+
+// Only frames whose own RMS exceeds this threshold contribute to the crest /
+// RMS aggregates. Dispatch audio is mostly between-utterance silence with
+// occasional bursts; including silence makes peak/RMS misleading vs the
+// WAV-file analyzer (which trims silence). 200 ≈ -44 dBFS, below normal
+// speech RMS but well above noise floor.
+static constexpr double TELEMETRY_CREST_RMS_MIN   = 200.0;
+
+namespace {
+
+class VocoderTelemetry {
+public:
+   void push_frame(bool muted, bool repeated, float er, int L_val, int Luv_val,
+                   float w0, float prev_w0, bool prev_any_voiced, bool cur_any_voiced,
+                   int vee_flips, float sfm,
+                   const int16_t* samples, int n)
+   {
+      ensure_init();
+      if (!enabled_) return;
+      std::lock_guard<std::mutex> lock(mtx_);
+
+      frames_++;
+      if (muted) muted_++;
+      if (repeated) repeated_++;
+      flips_ += vee_flips;
+      if (prev_w0 > 0.0f && std::fabs(w0 - prev_w0) / prev_w0 > 0.25f) jumps_++;
+      if (!prev_any_voiced && cur_any_voiced) uv_to_v_++;
+      er_sum_ += er;
+      if (er_samples_.size() < 200000) er_samples_.push_back(er);
+      if (L_val > 0) {
+         if (L_val < L_min_) L_min_ = L_val;
+         if (L_val > L_max_) L_max_ = L_val;
+         L_sum_ += L_val;
+         L_n_++;
+      }
+      Luv_sum_ += Luv_val;
+      if (sfm > 0.0f) { sfm_sum_ += sfm; sfm_n_++; }
+
+      // Gate crest/RMS aggregates on per-frame RMS so between-utterance
+      // silence doesn't inflate peak-over-mean-RMS for sparse dispatch audio.
+      int    frame_peak  = 0;
+      double frame_sumsq = 0.0;
+      for (int i = 0; i < n; i++) {
+         int v = samples[i] < 0 ? -samples[i] : samples[i];
+         if (v > frame_peak) frame_peak = v;
+         double s = (double)samples[i];
+         frame_sumsq += s * s;
+      }
+      audio_frames_total_++;
+      double frame_rms = (n > 0) ? std::sqrt(frame_sumsq / (double)n) : 0.0;
+      if (frame_rms > TELEMETRY_CREST_RMS_MIN) {
+         if (frame_peak > peak_) peak_ = frame_peak;
+         sumsq_  += frame_sumsq;
+         n_samp_ += n;
+         audio_frames_active_++;
+      }
+
+      maybe_print_();
+   }
+
+private:
+   void ensure_init()
+   {
+      if (init_) return;
+      const char* e = std::getenv("OP25_DEBUG_VOCODER");
+      enabled_ = (e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y' || e[0] == 't' || e[0] == 'T'));
+      last_print_ = std::chrono::steady_clock::now();
+      L_min_ = INT_MAX;
+      init_ = true;
+   }
+
+   void maybe_print_()
+   {
+      auto now = std::chrono::steady_clock::now();
+      auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - last_print_).count();
+      if (elapsed < TELEMETRY_WINDOW_SEC) return;
+      if (frames_ > 0) print_();
+      reset_();
+      last_print_ = now;
+   }
+
+   void print_()
+   {
+      const float audio_sec = (float)frames_ * 0.020f;
+      const float pct_mute  = 100.0f * (float)muted_ / (float)frames_;
+      const float pct_rep   = 100.0f * (float)repeated_ / (float)frames_;
+      const float flips_per_sec = (audio_sec > 0) ? (float)flips_ / audio_sec : 0.0f;
+      const float pct_jump  = 100.0f * (float)jumps_ / (float)frames_;
+      const float er_mean   = (float)(er_sum_ / (double)frames_);
+      float er_p95 = 0.0f;
+      if (!er_samples_.empty()) {
+         std::sort(er_samples_.begin(), er_samples_.end());
+         er_p95 = er_samples_[(size_t)((double)er_samples_.size() * 0.95)];
+      }
+      const float L_mean   = L_n_ ? (float)L_sum_ / (float)L_n_ : 0.0f;
+      const float Luv_mean = L_n_ ? (float)Luv_sum_ / (float)L_n_ : 0.0f;
+      const double rms = std::sqrt(sumsq_ / (double)std::max((uint64_t)1, n_samp_));
+      const float crest = (rms > 0) ? (float)((double)peak_ / rms) : 0.0f;
+      const float sfm_mean = sfm_n_ ? (float)(sfm_sum_ / (double)sfm_n_) : 0.0f;
+      const float pct_active = audio_frames_total_
+         ? (100.0f * (float)audio_frames_active_ / (float)audio_frames_total_)
+         : 0.0f;
+
+      std::fprintf(stderr,
+         "\n[VOCODER STATS] %ds window  audio=%.0fs  frames=%llu  uv->v=%llu\n"
+         "  frames    : muted=%.1f%%  repeated=%.1f%%\n"
+         "  voicing   : %.1f band-flips/sec\n"
+         "  pitch     : %.1f%% of frames with |dw0|/w0 > 0.25\n"
+         "  ER        : mean=%.4f  p95=%.4f   (mute threshold 0.0875)\n"
+         "  model     : L mean=%.1f (range %d-%d)  Luv mean=%.1f\n"
+         "  output    : crest=%.2f  SFM=%.3f   (crest from %.0f%% of frames above RMS gate)\n",
+         TELEMETRY_WINDOW_SEC, audio_sec,
+         (unsigned long long)frames_, (unsigned long long)uv_to_v_,
+         pct_mute, pct_rep,
+         flips_per_sec,
+         pct_jump,
+         er_mean, er_p95,
+         L_mean, (L_min_ == INT_MAX ? 0 : L_min_), L_max_, Luv_mean,
+         crest, sfm_mean, pct_active);
+
+      std::string hints;
+      auto add = [&](const char* h) {
+         if (!hints.empty()) hints += "; ";
+         hints += h;
+      };
+      if (crest > 8.5f) add("crest>8.5 - try +PHASE_C_ENV or +PHASE_LOW_BLEND");
+      else if (crest > 0.0f && crest < 3.0f) add("crest<3 - try -PHASE_C_ENV / -PHASE_W_RAND");
+      if (sfm_mean > 0.35f) add("SFM>0.35 - try +FMT_ALPHA");
+      else if (sfm_mean > 0.0f && sfm_mean < 0.08f) add("SFM<0.08 - try -FMT_ALPHA");
+      if (flips_per_sec > 12.0f) add("voicing chatter - try VOICING_SMOOTH_TAPS=5");
+      if (pct_jump > 5.0f) add("pitch instability - check RF / INTERP_PITCH_TOL");
+      std::fprintf(stderr, "  hints     : %s\n",
+                   hints.empty() ? "(metrics in healthy ranges)" : hints.c_str());
+   }
+
+   void reset_()
+   {
+      frames_ = muted_ = repeated_ = flips_ = jumps_ = uv_to_v_ = 0;
+      er_sum_ = 0.0; er_samples_.clear();
+      L_min_ = INT_MAX; L_max_ = 0; L_sum_ = 0; L_n_ = 0; Luv_sum_ = 0;
+      peak_ = 0; sumsq_ = 0.0; n_samp_ = 0;
+      sfm_sum_ = 0.0; sfm_n_ = 0;
+      audio_frames_total_ = 0; audio_frames_active_ = 0;
+   }
+
+   std::mutex mtx_;
+   bool init_ = false;
+   bool enabled_ = false;
+   std::chrono::steady_clock::time_point last_print_;
+
+   uint64_t frames_ = 0, muted_ = 0, repeated_ = 0;
+   uint64_t flips_ = 0, jumps_ = 0, uv_to_v_ = 0;
+   double er_sum_ = 0.0;
+   std::vector<float> er_samples_;
+   int L_min_ = INT_MAX, L_max_ = 0;
+   uint64_t L_sum_ = 0, L_n_ = 0, Luv_sum_ = 0;
+   int peak_ = 0;
+   double sumsq_ = 0.0;
+   uint64_t n_samp_ = 0;
+   double sfm_sum_ = 0.0;
+   uint64_t sfm_n_ = 0;
+   uint64_t audio_frames_total_ = 0;   // every frame
+   uint64_t audio_frames_active_ = 0;  // frames whose RMS passed the gate
+};
+
+static VocoderTelemetry g_vocoder_telem;
+
+}  // namespace
+
+// =============================================================================
+
 static const int BMTn[3600] = {
 	3, 3, 4, 5, 6, 7, 8, 3, 4, 5, 6, 7, 8, 9, 3, 4,
 	5, 6, 7, 8, 9, 10, 3, 4, 5, 6, 7, 8, 9, 10, 3, 4,
@@ -722,45 +1082,78 @@ static const float woaa[105] = {
 	1.418842, 1.367615, 1.317176, 1.267748, 1.219512, 1.172608, 1.127142, 1.083189, 1.040799
 };
 
-static const float PhzNz[57] = {
-	0.000000, 3.002978, -0.385743, -1.804058, 0.708389, 3.080091, 0.234237, -2.601564, 2.564900, 0.101063, -0.241570, -2.283176, 0.460491, -1.611275, 2.258339, -2.055267,
-	1.733923, 2.517236, -1.766211, 0.897032, -2.360999, -0.280836, -2.714514, 2.100092, 2.300326, -1.158767, -2.044268, -2.668387, -2.578737, 0.185036, 1.551429, 2.726814,
-	2.655614, 3.046857, 0.834348, -0.513595, 1.466037, 0.691121, 0.127319, -2.034924, -1.070655, 0.456588, -2.278682, 1.229021, -2.139595, -0.119750, -0.301534, 0.029391,
-	0.068775, 0.520336, 2.339119, -0.808328, 1.332154, 2.929768, -0.338316, 0.022767, -1.063795
-};
-
 software_imbe_decoder::software_imbe_decoder()
 {
-   int i,j;
-	//initialize
-   ER = 0;
+   voiced_phase_seed = 0xDEADBEEFu;
+   clear();
+}
+
+void
+software_imbe_decoder::clear()
+{
+   // Reset every piece of cross-frame state. Must be called between calls;
+   // otherwise the previous call's tail (high ER from a noisy ending, the
+   // stuck rpt_ctr, last vee_history) leaks into the next call and pins the
+   // gating into permanent mute - which produces fully-silent output files.
+   ER = 0.0f;
    rpt_ctr = 0;
    OldL = 0;
    L = 9;
    Old = 1; New = 0;
-   psi1 = 0.0;
-   for(i=0; i < 58; i++) {
-      for(j=0; j < 2; j++) {
-         log2Mu[i][j] = 0.0;
+   psi1 = 0.0f;
+   Oldw0 = 0.0f;
+   w0 = 0.0f;
+   Luv = 0.0f;
+   ErFlag = 0;
+
+   memset(vee_history, 0, sizeof(vee_history));
+   memset(vee_override_, 0, sizeof(vee_override_));
+   vee_override_active_ = false;
+
+   for (int i = 0; i < 58; i++) {
+      for (int j = 0; j < 2; j++) log2Mu[i][j] = 0.0f;
+   }
+   for (int i = 0; i < 57; i++) {
+      for (int j = 0; j < 2; j++) {
+         phi[i][j] = 0.0f;
+         M[i][j]   = 0.0f;
+         Mu[i][j]  = 0.0f;
+         vee[i][j] = 0;
       }
    }
-   for(i=0; i < 57; i++) {
-      for(j=0; j < 2; j++) {
-         phi[i][j] = 0.0;
-      }
+   memset(Olduw, 0, sizeof(Olduw));
+   memset(sv,    0, sizeof(sv));
+   memset(suv,   0, sizeof(suv));
+
+   // Re-seed unvoiced excitation. The full 32-bit xorshift32 state lives in
+   // unvoiced_noise_state so its period is 2^32 - 1; the u[] array just
+   // caches per-frame noise samples in the LCG-era output range [0, 53124].
+   unvoiced_noise_state = 0xC0FFEEu;
+   u[0] = next_u(0);
+   for (int i = 1; i < 211; i++) {
+      u[i] = next_u(0);
    }
-   for(i=0; i < 256; i++) {
-      Olduw[i] = 0.0;
-   }
-   u[0] = 3147;
-   for(i=1; i < 211; i++) {
-      u[i] = next_u(u[i-1]);
-   }
+
+   // voiced_phase_seed is intentionally NOT reset - xorshift32 with a fixed
+   // initial seed would make every call's voiced-phase noise identical
+   // (low-grade comb artifact). Let it evolve naturally across calls.
 }
 
 uint32_t
-software_imbe_decoder::next_u(uint32_t u) {
-   return (u * 171 + 11213) % 53125;
+software_imbe_decoder::next_u(uint32_t /*unused*/) {
+   // Long-period unvoiced noise. Original LCG (171*u + 11213) mod 53125 had a
+   // FULL period of 53125 samples (Hull-Dobell conditions all hold). An earlier
+   // version of this code stepped xorshift32 then folded mod 53125 with the
+   // *folded* value used as the next state - that capped the cycle structure
+   // at 53125 again with no guarantee of full period. Keep a real 32-bit
+   // xorshift32 state separately from the modulo output; period = 2^32 - 1.
+   //
+   // The input arg is kept for caller compatibility but ignored.
+   if (unvoiced_noise_state == 0) unvoiced_noise_state = 0xC0FFEEu;
+   unvoiced_noise_state ^= unvoiced_noise_state << 13;
+   unvoiced_noise_state ^= unvoiced_noise_state >> 17;
+   unvoiced_noise_state ^= unvoiced_noise_state << 5;
+   return unvoiced_noise_state % 53125;
 }
 
 software_imbe_decoder::~software_imbe_decoder()
@@ -867,6 +1260,7 @@ software_imbe_decoder::decode_fullrate(int16_t samples[IMBE_SAMPLES_PER_FRAME], 
 	float SE = 0;
 	int en, tmp_f;
 	bool muted = false;
+	bool repeated = false;
     int b0 = ((u0 >> 4) & 0xfc) | ((u7 >> 1) & 0x3);
 
 	ER = (0.95 * ER) + (0.000365 * ET);
@@ -875,6 +1269,8 @@ software_imbe_decoder::decode_fullrate(int16_t samples[IMBE_SAMPLES_PER_FRAME], 
 	} else if(b0 > 207 || E0 >= 2 || ET >=(10 + 40 * ER)) {      // Frame Repeat per TIA-102-BABA-A section 7.7
 		if (repeat_last()) {                                     // mute if repeat not allowed
 			muted = true;
+		} else {
+			repeated = true;
 		}
 	} else {                                                     // Voice Frame decoding
 		rpt_ctr = 0;
@@ -891,7 +1287,46 @@ software_imbe_decoder::decode_fullrate(int16_t samples[IMBE_SAMPLES_PER_FRAME], 
 		enhance_spectral_amplitudes(SE);
 	}
 	if (!muted) {
-		adaptive_smoothing(SE, ET);
+		if (repeated) {
+			// Frame-repeat: decode_vuv / decode_spectral_amplitudes did NOT
+			// run this frame, so vee/M/Mu/phi[New] still hold whatever was
+			// last written into the [New] slot - which because of the
+			// unconditional Old/New ping-pong is actually data from TWO
+			// frames ago, not the previous frame. Synth would then
+			// interpolate two-frames-old -> previous, going backwards in
+			// time. Copy [Old] -> [New] so synth re-renders the last good
+			// frame; adaptive_smoothing / smooth_voicing / postfilter are
+			// also skipped because their effects are already baked into the
+			// [Old] values (re-applying would compound).
+			//
+			// Apply REPEAT_AMPLITUDE_DECAY to M only - compounds across
+			// consecutive repeats to fade held formants out before the mute
+			// threshold hits. See the REPEAT_AMPLITUDE_DECAY notes at the
+			// top of this file.
+			for (int l = 0; l < 57; l++) {
+				vee[l][New] = vee[l][Old];
+				M[l][New]   = params_.repeat_amplitude_decay * M[l][Old];
+				Mu[l][New]  = Mu[l][Old];
+				phi[l][New] = phi[l][Old];
+			}
+			for (int l = 0; l < 58; l++) log2Mu[l][New] = log2Mu[l][Old];
+			L = OldL;
+			w0 = Oldw0;
+		} else {
+			adaptive_smoothing(SE, ET);
+			smooth_voicing_decisions();
+			compute_envelope_phases();   // BEFORE postfilter - sees raw M
+			apply_formant_postfilter();
+		}
+
+		// Optional offline / multi-pass voicing override (one-shot). Applied
+		// AFTER decode_vuv + smoothing + envelope phase, BEFORE synth - so
+		// imbe_tune in --multipass can re-decode with externally-smoothed
+		// voicing without disturbing the rest of the per-frame state.
+		if (vee_override_active_) {
+			for (int l = 1; l <= 56; l++) vee[l][New] = vee_override_[l];
+			vee_override_active_ = false;
+		}
 
 		// (8000 samp/sec) * (1 sec / 50 compressed voice frames) = 160 samples/frame
 
@@ -916,9 +1351,57 @@ software_imbe_decoder::decode_fullrate(int16_t samples[IMBE_SAMPLES_PER_FRAME], 
 			samples[en] = 0;
 		}
 	}
-	OldL = L;
-	Oldw0 = w0;
-	tmp_f = Old; Old = New; New = tmp_f;
+
+	// Telemetry push (no-op unless OP25_DEBUG_VOCODER is set).
+	{
+		bool prev_any_v = false, cur_any_v = false;
+		int  flips = 0;
+		float sfm = 0.0f;
+		// Only meaningful when this frame actually decoded/synthesized.
+		// On muted frames, vee[New] is stale (from two frames ago, see
+		// fix-#2 note above), so comparing it to vee[Old] would emit
+		// spurious flips and pitch-jumps.
+		if (!muted) {
+			int maxL = (L > OldL) ? L : OldL;
+			for (int l = 1; l <= maxL; l++) {
+				int cur  = (l <= L)    ? vee[l][New] : 0;
+				int prev = (l <= OldL) ? vee[l][Old] : 0;
+				if (cur)  cur_any_v  = true;
+				if (prev) prev_any_v = true;
+				if (cur != prev) flips++;
+			}
+			if (L > 0) {
+				double arith = 0.0, log_geom = 0.0;
+				int nz = 0;
+				for (int l = 1; l <= L; l++) {
+					float m = M[l][New];
+					if (m > 1e-6f) {
+						arith += m;
+						log_geom += std::log((double)m);
+						nz++;
+					}
+				}
+				if (nz > 0 && arith > 0.0) {
+					double am = arith / (double)nz;
+					double gm = std::exp(log_geom / (double)nz);
+					sfm = (float)(gm / am);
+				}
+			}
+		}
+		g_vocoder_telem.push_frame(muted, repeated, ER, L, (int)Luv,
+		                           w0, Oldw0, prev_any_v, cur_any_v,
+		                           flips, sfm, samples, 160);
+	}
+
+	// Only advance Old/New on a frame we actually decoded/synthesized.
+	// On a mute frame the Old/New labels stay put so the next non-mute
+	// frame's [Old] still points at the last actually-synthesized data,
+	// not two-frames-ago via parity of the ping-pong.
+	if (!muted) {
+		OldL = L;
+		Oldw0 = w0;
+		tmp_f = Old; Old = New; New = tmp_f;
+	}
 }
 
 void
@@ -942,6 +1425,9 @@ software_imbe_decoder::decode_tap(int16_t samples[IMBE_SAMPLES_PER_FRAME], int _
 	// decode_spectral_amplitudes(Start3, Start8);
 	enhance_spectral_amplitudes(SE);
 	adaptive_smoothing(SE, ET);
+	smooth_voicing_decisions();
+	compute_envelope_phases();   // BEFORE postfilter - sees raw M
+	apply_formant_postfilter();
 
 	// (8000 samp/sec) * (1 sec / 50 compressed voice frames) = 160 samples/frame
 
@@ -1302,6 +1788,261 @@ software_imbe_decoder::enhance_spectral_amplitudes(float& SE)
 }
 
 void
+software_imbe_decoder::smooth_voicing_decisions()
+{
+   // Voicing-decision median smoothing, after US6912496 (DVSI, expired Mar
+   // 2023). For each harmonic l, replace vee[l][New] with the majority across
+   // VOICING_SMOOTH_TAPS frames (current + (N-1) past). Cleans up V/UV
+   // chattering at phoneme boundaries. Per-frame pre-smoothing originals are
+   // pushed into vee_history so smoothing doesn't compound over time.
+   if (params_.voicing_smooth_taps < 2) return;
+
+   // History must still be updated (so when smoothing later kicks in, it has
+   // recent frames to median across). But the actual median writeback is
+   // skipped on low-error frames - the patent applies smoothing only to
+   // "erroneously coded" frames; smoothing clean frames costs latency on
+   // legitimate fast V/UV transitions for no benefit.
+   const bool apply = (ER >= params_.voicing_smooth_er_threshold);
+
+   const int TAPS = (params_.voicing_smooth_taps > 4) ? 4 : params_.voicing_smooth_taps;
+   const int PAST = TAPS - 1;
+   const int majority = (TAPS / 2) + 1;
+
+   int original[57];
+   for (int l = 1; l <= 56; l++) {
+      original[l] = (l <= L) ? vee[l][New] : 0;
+   }
+
+   if (apply) {
+      for (int l = 1; l <= L; l++) {
+         int sum = original[l];
+         for (int p = 0; p < PAST; p++) sum += vee_history[l][p];
+         vee[l][New] = (sum >= majority) ? 1 : 0;
+      }
+   }
+
+   // Always shift history with the raw (pre-smoothing) value so future-frame
+   // medians look at unaltered input.
+   for (int l = 1; l <= 56; l++) {
+      for (int p = PAST - 1; p > 0; p--) {
+         vee_history[l][p] = vee_history[l][p - 1];
+      }
+      vee_history[l][0] = original[l];
+   }
+}
+
+void
+software_imbe_decoder::get_decoded_voicing(int out[57]) const
+{
+   // After decode_fullrate completes, the just-finished frame's voicing
+   // sits in vee[l][Old] (Old/New swap moved it there).
+   out[0] = 0;
+   for (int l = 1; l <= 56; l++) {
+      out[l] = vee[l][Old];
+   }
+}
+
+void
+software_imbe_decoder::set_voicing_override(const int in[57])
+{
+   for (int l = 1; l <= 56; l++) {
+      vee_override_[l] = in[l] ? 1 : 0;
+   }
+   vee_override_[0] = 0;
+   vee_override_active_ = true;
+}
+
+void
+software_imbe_decoder::compute_envelope_phases()
+{
+   // Voiced phase regeneration per US5701390 (DVSI, expired Feb 2015).
+   //
+   // Three corrections vs the older inline version that lived in synth_voiced:
+   //   - Reads M (the enhanced spectral magnitudes) BEFORE apply_formant_postfilter
+   //     has run, so the Hilbert kernel sees the un-postfiltered envelope.
+   //     Called from decode_fullrate prior to the postfilter.
+   //   - Uses the proper discrete Hilbert kernel  h(n) = 2/(pi*n) for odd n
+   //     (and 0 for even n) instead of the simple 1/m fallback. That's the
+   //     actual log-magnitude -> minimum-phase transform; the 1/m version was
+   //     a rough approximation that exaggerated low-order terms.
+   //   - Subtracts the in-band mean of B = log2(M) before convolving, so the
+   //     boundary extensions (symmetric for l<=0, geometric decay for l>L)
+   //     don't leak DC into the phase output. The Hilbert transform has no
+   //     DC response; this restores that property under truncation.
+
+   // UV->V transition phase reset, after US6963833 (DVSI, expired Mar 2022).
+   // Patent specifies "phases for each harmonic are initialized with a fixed
+   // set of values" - i.e. a per-harmonic table of predetermined offsets that
+   // are deliberately misaligned so the harmonics don't sum coherently at
+   // sample 0. Earlier version of this code just set psi1=0 on UV->V, which
+   // could leave harmonics aligned if the envelope-phase term was small
+   // (smooth spectrum at onset) - exactly the saturation the patent defends
+   // against.
+   //
+   // The table below is 56 phase offsets drawn from a fixed permutation of
+   // {0, pi/3, 2pi/3, pi, 4pi/3, 5pi/3} so adjacent harmonics never share a
+   // phase value, computed once. Setting psi1=0 then adding these offsets
+   // gives the patent's "balanced output waveforms preventing saturation
+   // distortions."
+   static const float uv_to_v_phase_table[57] = {
+      0.000f,
+      0.000f,   2.094f,   4.189f,   1.047f,   3.142f,   5.236f,   2.094f,   4.189f,
+      0.000f,   3.142f,   1.047f,   5.236f,   2.094f,   0.000f,   4.189f,   3.142f,
+      1.047f,   5.236f,   0.000f,   2.094f,   4.189f,   3.142f,   1.047f,   5.236f,
+      2.094f,   0.000f,   3.142f,   4.189f,   1.047f,   5.236f,   2.094f,   3.142f,
+      0.000f,   4.189f,   1.047f,   5.236f,   3.142f,   2.094f,   0.000f,   4.189f,
+      1.047f,   3.142f,   5.236f,   2.094f,   0.000f,   4.189f,   1.047f,   3.142f,
+      5.236f,   0.000f,   2.094f,   4.189f,   1.047f,   3.142f,   5.236f,   2.094f
+   };
+
+   if (params_.uv_to_v_reset) {
+      bool prev_any_voiced = false;
+      for (int l = 1; l <= OldL && !prev_any_voiced; l++) {
+         if (vee[l][Old]) prev_any_voiced = true;
+      }
+      bool cur_any_voiced = false;
+      for (int l = 1; l <= L && !cur_any_voiced; l++) {
+         if (vee[l][New]) cur_any_voiced = true;
+      }
+      if (!prev_any_voiced && cur_any_voiced) {
+         psi1 = 0.0f;
+         // Pre-seed phi[][Old] from the table so the synthesizer's interp
+         // path (which reads phi[Old]) sees the misaligned values too on
+         // the very first synthesis after onset.
+         for (int l = 1; l <= 56; l++) {
+            phi[l][Old] = uv_to_v_phase_table[l];
+         }
+      }
+   }
+
+   psi1 = psi1 + (Oldw0 + w0) * 80;
+   psi1 = remainderf(psi1, 2 * M_PI);
+
+   const int MAX_D = 19;
+   const int D = (params_.phase_kernel_d > MAX_D) ? MAX_D : params_.phase_kernel_d;
+
+   // Build log-magnitude vector B[1..L] and subtract its mean (DC removal).
+   float B[2 * 19 + 57];   // index B[l + MAX_D] for l in [-MAX_D, 56+MAX_D]
+   for (int i = 0; i < (int)(sizeof(B)/sizeof(B[0])); i++) B[i] = 0.0f;
+
+   double mean_B = 0.0;
+   int    n_B    = 0;
+   for (int l = 1; l <= L; l++) {
+      float mag = M[l][New];
+      float bl  = (mag > 1e-6f) ? log2f(mag) : -20.0f;
+      B[l + MAX_D] = bl;
+      mean_B += bl;
+      n_B++;
+   }
+   if (n_B > 0) mean_B /= (double)n_B;
+   for (int l = 1; l <= L; l++) {
+      B[l + MAX_D] -= (float)mean_B;
+   }
+   // Boundary extensions: B[0]=0 already; symmetric reflection for l<0,
+   // geometric decay for l>L. All operating on zero-mean B now.
+   for (int l = 1; l <= D; l++) {
+      B[-l + MAX_D] = B[l + MAX_D];
+   }
+   {
+      float decay = 1.0f;
+      float B_L = B[L + MAX_D];
+      for (int l = L + 1; l <= L + D && l < 56 + MAX_D; l++) {
+         decay *= params_.phase_kernel_gamma;
+         B[l + MAX_D] = B_L * decay;
+      }
+   }
+
+   // Proper discrete Hilbert kernel weights, precomputed once per call.
+   // h(m) = 2/(pi*m) for odd m, h(m) = 0 for even m.
+   const float two_over_pi = 2.0f / (float)M_PI;
+
+   float rho = (L > 0) ? ((float)Luv / (float)L) : 0.0f;
+   const int MaxL = (L > OldL) ? L : OldL;
+   for (int ell = 1; ell <= MaxL; ell++) {
+      float env_phase = 0.0f;
+      for (int m = 1; m <= D; m += 2) {  // odd-only per Hilbert kernel
+         env_phase += two_over_pi * (B[ell + m + MAX_D] - B[ell - m + MAX_D]) / (float)m;
+      }
+      uint32_t s = voiced_phase_seed;
+      s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+      voiced_phase_seed = s;
+      float z = ((float)s * (2.0f / 4294967296.0f) - 1.0f) * (float)M_PI;
+      if (ell <= L/4) {
+         phi[ell][New] = psi1 * ell
+                       + params_.phase_low_blend * params_.phase_c_env * env_phase;
+      } else {
+         phi[ell][New] = psi1 * ell
+                       + params_.phase_c_env * env_phase
+                       + params_.phase_w_rand * rho * z;
+      }
+   }
+}
+
+void
+software_imbe_decoder::apply_formant_postfilter()
+{
+   // Adaptive formant postfilter, conceptually after US5241650 (expired 2009).
+   // Implementation and tuning notes are in the FMT_* block at the top of this
+   // file.
+   if (L < 4) return;
+
+   float logM[57] = {0};
+   for (int l = 1; l <= L; l++) {
+      float m = M[l][New];
+      logM[l] = (m > 1e-6f) ? log2f(m) : -20.0f;
+   }
+
+   // (2W+1)-tap smoothing of log magnitudes with symmetric reflection at
+   // the band edges (gap 5a). Clamp-to-edge biased the smoothed value at
+   // l=1 and l=L to itself, which over-emphasized those harmonics relative
+   // to mid-band; reflection gives them a real neighborhood.
+   const int W_local = params_.fmt_w;
+   float logM_smooth[57] = {0};
+   for (int l = 1; l <= L; l++) {
+      float sum = 0.0f;
+      int count = 0;
+      for (int j = l - W_local; j <= l + W_local; j++) {
+         int jr;
+         if (j < 1) {
+            jr = 2 - j;          // 0 -> 2, -1 -> 3, ...
+            if (jr > L) jr = L;  // very short L safety
+         } else if (j > L) {
+            jr = 2 * L - j;      // L+1 -> L-1, L+2 -> L-2, ...
+            if (jr < 1) jr = 1;
+         } else {
+            jr = j;
+         }
+         sum += logM[jr];
+         count++;
+      }
+      logM_smooth[l] = sum / (float)count;
+   }
+
+   // Apply contrast emphasis only to voiced harmonics (gap 5b). Unvoiced
+   // bands carry noise-like content where there's no formant peak to
+   // emphasize; running the postfilter on them just makes noise sharper.
+   float energy_before = 0.0f, energy_after = 0.0f;
+   for (int l = 1; l <= L; l++) {
+      energy_before += M[l][New] * M[l][New];
+      if (vee[l][New]) {
+         float scale = exp2f(params_.fmt_alpha * (logM[l] - logM_smooth[l]));
+         M[l][New] = M[l][New] * scale;
+      }
+      energy_after += M[l][New] * M[l][New];
+   }
+
+   // Renormalize TOTAL energy (voiced bands modified, unvoiced unchanged).
+   // Preserves overall loudness so the postfilter doesn't shift balance
+   // between voiced and unvoiced regions in mixed-voicing frames.
+   if (energy_after > 1e-6f) {
+      float norm = sqrtf(energy_before / energy_after);
+      for (int l = 1; l <= L; l++) {
+         M[l][New] = M[l][New] * norm;
+      }
+   }
+}
+
+void
 software_imbe_decoder::ifft(float FDi[], float FDq[], float TD[]) // ToDo: replace "real IFFT" with fftw3 IFFT proc!
 {
 	//Inverse FFT:
@@ -1382,7 +2123,11 @@ software_imbe_decoder::rearrange(uint32_t u0, uint32_t u1, uint32_t u2, uint32_t
 
    w0 = 4 * M_PI /(bee[0] + 39.5);
 
-   L =(int)(.9254 * floorf((M_PI / w0) + .25)); if(L < 9 || L > 56) exit(2);
+   L =(int)(.9254 * floorf((M_PI / w0) + .25));
+   // Bit errors in bee[0] can produce out-of-spec L. Clamp instead of exit():
+   // a clamped frame is wrong but the caller's repeat/mute logic absorbs it.
+   if(L < 9) L = 9;
+   if(L > 56) L = 56;
 
    if( L > 36) {
       K = 12;
@@ -1581,22 +2326,17 @@ software_imbe_decoder::synth_voiced()
 
    int ell, en;
 
-   if( L > OldL) { 
-      MaxL = L; 
+   if( L > OldL) {
+      MaxL = L;
    } else {
       MaxL = OldL;
    }
 
-   psi1 = psi1 +(Oldw0 + w0) * 80;
-   psi1 = remainderf(psi1, 2 * M_PI); // ToDo: decide if its 2pi or pi^2 // YEP it should be 2pi
-
-   for(ell = 1; ell <= L/4; ell++) {
-      phi[ell][ New] = psi1 * ell;
-   }
-
-   for(; ell <= MaxL; ell++) {
-      phi[ell][ New] = psi1 * ell /* + Tmp * PhzNz[ell] */;
-   }
+   // Phase regeneration was moved to compute_envelope_phases(), which is
+   // called by decode_fullrate BEFORE apply_formant_postfilter runs. That way
+   // the Hilbert kernel sees the pre-postfilter magnitudes - the postfilter
+   // and the phase regen don't fight each other through M[l][New]. See the
+   // "Implementation gaps and assumptions" section of VOCODER-IMPROVEMENTS.md.
 
    for(en = 0; en <= 159; en++) {
       sv[en] = 0;
@@ -1618,7 +2358,11 @@ software_imbe_decoder::synth_voiced()
 
       if(vee[ell][ New]) {
          if ( vee[ell][ Old]) {
-            if(ell < 8 && fabsf(w0 - Oldw0) < .1 * w0) { // (fine transition)
+            // Fine-transition gating loosened per US6131084 (DVSI, expired
+            // ~2017): extend smooth amp/freq/phase interpolation higher in
+            // the spectrum and across mild pitch wobble. Tuning in
+            // INTERP_MAX_L / INTERP_PITCH_TOL at top of file.
+            if(ell < params_.interp_max_l && fabsf(w0 - Oldw0) < params_.interp_pitch_tol * w0) { // (fine transition)
                Dpl = phi[ell][ New] - phi[ell][ Old] -(Oldw0 + w0) * ell * 80;
                Dwl = .00625 * (Dpl - 2 * M_PI * floorf((Dpl + M_PI) / (2 * M_PI)));
                THa = (Oldw0 * (float)ell + Dwl);

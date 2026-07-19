@@ -56,6 +56,7 @@ namespace gr {
 
         p25p1_fdma::~p25p1_fdma()
         {
+            if (capture_file_) { fclose(capture_file_); capture_file_ = nullptr; }
             delete framer;
         }
 
@@ -242,6 +243,12 @@ namespace gr {
 			rx_status.last_update = time(NULL);
 			for (int i=0; i<20; i++)
 				error_history[i] = -1;
+			// Pick up env-var-based IMBE capture directory. Cleared on dtor.
+			const char* env_cap = std::getenv("OP25_IMBE_CAPTURE_DIR");
+			if (env_cap && env_cap[0]) {
+				capture_dir_ = env_cap;
+				fprintf(stderr, "[IMBE capture] enabled, dir=%s\n", env_cap);
+			}
 		}
 
 		void p25p1_fdma::reset_rx_status() {
@@ -278,6 +285,12 @@ namespace gr {
 		}
 		void p25p1_fdma::clear() {
 			p1voice_decode.clear();
+			software_decoder.clear();   // was leaking ER/state across calls -> silent recordings
+			d_imbe_er = 0.0f;
+			d_imbe_rpt_ctr = 0;
+			memset(d_imbe_last_vec, 0, sizeof(d_imbe_last_vec));
+			// Close any active IMBE capture file - next call will open a fresh one.
+			if (capture_file_) { fclose(capture_file_); capture_file_ = nullptr; }
 		}
 
         void p25p1_fdma::process_duid(uint32_t const duid, uint32_t const nac, const uint8_t* buf, const int len) {
@@ -841,6 +854,46 @@ namespace gr {
 
                     errs = imbe_header_decode(cw, u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], E0, ET);
 
+                    // IMBE frame capture for offline tuning. Open a per-call
+                    // file the first time we see a frame after a clear(), and
+                    // append one fixed-size record per frame.
+                    if (!capture_dir_.empty()) {
+                        if (capture_file_ == nullptr) {
+                            // Filename: <dir>/p25imbe_<tgid>_<epoch_ms>.imbe
+                            char fname[1024];
+                            uint64_t ms = (uint64_t)(time(NULL)) * 1000ULL;
+                            snprintf(fname, sizeof(fname),
+                                     "%s/p25imbe_tg%u_%llu.imbe",
+                                     capture_dir_.c_str(),
+                                     (unsigned)vf_tgid,
+                                     (unsigned long long)ms);
+                            capture_file_ = fopen(fname, "wb");
+                            if (capture_file_) {
+                                fprintf(stderr, "[IMBE capture] -> %s\n", fname);
+                                // 16-byte header: "P25IMBE\0" magic + uint32 version + uint32 reserved
+                                const char magic[8] = {'P','2','5','I','M','B','E','\0'};
+                                uint32_t ver = 1, reserved = 0;
+                                fwrite(magic, 1, 8, capture_file_);
+                                fwrite(&ver, 4, 1, capture_file_);
+                                fwrite(&reserved, 4, 1, capture_file_);
+                            } else {
+                                // Disable further attempts so we don't spam errors
+                                // every 20 ms; user can re-enable by restarting.
+                                fprintf(stderr, "[IMBE capture] fopen failed for %s: %s — disabling capture\n",
+                                        fname, std::strerror(errno));
+                                capture_dir_.clear();
+                            }
+                        }
+                        if (capture_file_) {
+                            // 40-byte record: u[0..7] (8 u32) + E0 (u32) + ET (u32)
+                            uint32_t rec[10] = {
+                                u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
+                                E0, ET
+                            };
+                            fwrite(rec, 4, 10, capture_file_);
+                        }
+                    }
+
                     if (d_debug >= 9) {
                         packed_codeword p_cw;
                         imbe_pack(p_cw, u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]);
@@ -908,16 +961,44 @@ namespace gr {
                                 // This is vocoder that is for half-rate
                                 software_decoder.decode_fullrate(snd, u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], E0, ET);
                             } else {
-
-                                // This is the older, fullrate vocoder
-                                // it was copied from p25p1_voice_decode.cc
-                                int16_t frame_vector[8];
-
-                                for (int i=0; i < 8; i++) { // Ugh. For compatibility convert imbe params from uint32_t to int16_t
-                                    frame_vector[i] = u[i] & 0xFFFF;
+                                // TIA-102.BABA-A §7.7-7.8: gate the fixed-point decoder on
+                                // smoothed ER and repeat-counter the same way the float
+                                // path does internally. On repeat, re-run the vocoder with
+                                // the previous good frame_vector so the synthesizer keeps
+                                // phase continuity (a PCM-level memcpy of the previous 20ms
+                                // sounds robotic and shows up as a 50Hz comb in the output).
+                                d_imbe_er = (0.95f * d_imbe_er) + (0.000365f * (float)ET);
+                                int b0 = ((u[0] >> 4) & 0xfc) | ((u[7] >> 1) & 0x3);
+                                bool muted = false, repeated = false;
+                                if (d_imbe_er > 0.0875f) {
+                                    muted = true;
+                                } else if (b0 > 207 || E0 >= 2 || ET >= (uint32_t)(10.0f + 40.0f * d_imbe_er)) {
+                                    if (++d_imbe_rpt_ctr >= 4)
+                                        muted = true;
+                                    else
+                                        repeated = true;
+                                } else {
+                                    d_imbe_rpt_ctr = 0;
                                 }
-                                frame_vector[7] >>= 1;
-                                vocoder.imbe_decode(frame_vector, snd);
+
+                                int16_t frame_vector[8];
+                                if (repeated) {
+                                    memcpy(frame_vector, d_imbe_last_vec, sizeof(frame_vector));
+                                } else {
+                                    for (int i=0; i < 8; i++) {
+                                        frame_vector[i] = u[i] & 0xFFFF;
+                                    }
+                                    frame_vector[7] >>= 1;
+                                    if (!muted) {
+                                        memcpy(d_imbe_last_vec, frame_vector, sizeof(frame_vector));
+                                    }
+                                }
+
+                                if (muted) {
+                                    memset(snd, 0, sizeof(snd));
+                                } else {
+                                    vocoder.imbe_decode(frame_vector, snd);
+                                }
                             }
 
                             if (op25audio.enabled()) {      // decoded audio goes out via UDP (normal code path)
